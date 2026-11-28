@@ -19,7 +19,7 @@ def main() -> int:
         import gi
         gi.require_version("Gtk", "3.0")
         gi.require_version("WebKit2", "4.1")
-        from gi.repository import Gtk, WebKit2
+        from gi.repository import GLib, Gtk, WebKit2
     except (ImportError, ValueError) as exc:
         print("The desktop window needs GTK 3 and WebKit2GTK 4.1 for the system Python.\n"
               "Run it with /usr/bin/python3, or install: sudo apt install gir1.2-webkit2-4.1\n"
@@ -37,9 +37,15 @@ def main() -> int:
     if os.environ.get("DISK_CLEANER_DEBUG"):
         print(url)
 
+    GLib.set_prgname("disk-cleaner")  # matches StartupWMClass in the .desktop file
+    GLib.set_application_name("Disk Cleaner")
     win = Gtk.Window(title="Disk Cleaner")
     win.set_default_size(1360, 860)
-    win.set_icon_name("drive-harddisk")
+    icon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "packaging", "disk-cleaner.svg")
+    if os.path.exists(icon):
+        win.set_icon_from_file(icon)
+    else:
+        win.set_icon_name("drive-harddisk")
     settings = WebKit2.Settings()
     settings.set_enable_developer_extras(bool(os.environ.get("DISK_CLEANER_DEBUG")))
     settings.set_javascript_can_access_clipboard(True)
