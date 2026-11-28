@@ -26,8 +26,12 @@ def main() -> int:
               f"({exc})", file=sys.stderr)
         return 1
 
+    from .watcher import AutoScanner
+
     app = App()
     server = serve(app)
+    app.auto = AutoScanner(app)
+    app.auto.start()
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/?token={app.token}"
     if os.environ.get("DISK_CLEANER_DEBUG"):

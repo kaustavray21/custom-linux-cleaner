@@ -110,6 +110,7 @@ class App:
         self.store = Store(db_path or scan_db_path())
         self.scans = ScanManager(self.store)
         self.dups: DuplicateFinder | None = None
+        self.auto = None  # AutoScanner, attached by the desktop app
         self.routes = {
             ("GET", "/api/status"): self.status,
             ("POST", "/api/scan"): self.start_scan,
@@ -187,6 +188,7 @@ class App:
             "progress": self.scans.progress.snapshot(),
             "error": self.scans.error,
             "last_scan": meta.get("finished"),
+            "auto": self.auto.status() if self.auto else None,
             "now": time.time(),
         }
 

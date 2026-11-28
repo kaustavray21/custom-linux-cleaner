@@ -339,14 +339,18 @@ function renderScanBox() {
   if (st.scanning) {
     const p = st.progress;
     box.replaceChildren(
-      el("div", {}, el("strong", {}, p.phase === "saving" ? "Saving…" : "Scanning…")),
+      el("div", {}, el("strong", {}, p.phase === "saving" ? "Saving…" : "Scanning…"),
+      st.auto?.last_reason && Date.now() / 1000 - st.auto.last_auto < 300 ? el("div", {}, `Automatic: ${st.auto.last_reason}`) : null),
       el("div", { class: "progress-text" }, `${fmtNum(p.dirs)} folders · ${fmtNum(p.files)} files · ${fmtBytes(p.bytes)}`),
       el("div", { class: "muted", title: p.current, style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, p.current),
       el("button", { class: "btn small", onclick: () => api("/api/scan/cancel", {}) }, "Cancel"));
     return;
   }
+  const auto = st.auto;
   box.replaceChildren(...[
     el("div", {}, st.last_scan ? `Last scan: ${fmtAge(st.last_scan)}` : "Not scanned yet"),
+    auto ? el("div", { title: auto.watching.join("\n") }, auto.enabled
+      ? `Auto-scan on · watching ${auto.watching.length} folders${auto.pending ? " · changes seen" : ""}` : "Auto-scan off") : null,
     st.service_scanning ? el("div", {}, "Background scan running…") : null,
     st.error ? el("div", { class: "notice" }, st.error) : null,
     el("button", { class: "btn primary", disabled: st.service_scanning, onclick: startScan }, "Rescan now")].filter(Boolean));
