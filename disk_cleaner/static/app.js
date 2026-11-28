@@ -278,6 +278,7 @@ const SCREENS = [
   ["caches", "Caches & Junk"],
   ["trash", "Trash"],
   ["history", "History"],
+  ["settings", "Settings"],
 ];
 const state = { screen: "overview", params: {}, status: null, summary: null };
 
@@ -858,10 +859,57 @@ async function renderHistory() {
     ], h.items, { empty: "Nothing yet." })));
 }
 
+// ---------------------------------------------------------------- Settings
+async function renderSettings() {
+  const { settings: st, service: svc } = await api("/api/settings");
+  const auto = el("input", { type: "checkbox", id: "auto", checked: st.auto_scan });
+  const hours = el("select", { id: "hours" }, [6, 12, 24, 48, 72, 168].map((h) =>
+    el("option", { value: h, selected: st.interval_hours === h }, h < 48 ? `Every ${h} hours` : `Every ${h / 24} days`)));
+  const dup = el("select", { id: "dup" }, [[1024, "1 KB"], [100 * 1024, "100 KB"], [1024 ** 2, "1 MB"], [10 * 1024 ** 2, "10 MB"]]
+    .map(([v, l]) => el("option", { value: v, selected: st.dup_min_size === v }, l)));
+  const excl = el("textarea", { rows: 4, style: { width: "100%", padding: "8px", borderRadius: "8px", border: "1px solid var(--border)", background: "var(--surface-2)" },
+    placeholder: "One folder per line, e.g. /mnt/backup" }, (st.exclude || []).join("\n"));
+  const save = async (extra = {}) => {
+    try {
+      await api("/api/settings", { auto_scan: auto.checked, interval_hours: +hours.value, dup_min_size: +dup.value,
+        exclude: excl.value.split("\n"), ...extra });
+      toast("Settings saved");
+      render();
+    } catch (e) { toast(e.message, 8000); }
+  };
+  const fmtSys = (v) => (v && v !== "n/a" ? v : "–");
+  const row = (label, control, hint) => el("div", { style: { display: "grid", gridTemplateColumns: "260px 1fr", gap: "12px", alignItems: "start", marginBottom: "14px" } },
+    el("label", {}, el("strong", {}, label), hint ? el("div", { class: "muted", style: { fontSize: "12px" } }, hint) : null), control);
+  return el("div", {},
+    el("h1", {}, "Settings"),
+    el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("h2", {}, "Automatic scanning"),
+      row("Scan automatically", el("label", {}, auto, " Rescan in the background and when files change"),
+        "Uses a systemd user timer when the app is closed"),
+      row("Background scan interval", hours),
+      row("Background service", svc.installed
+        ? el("div", {}, el("div", {}, svc.enabled ? "Installed and enabled" : "Installed, disabled"),
+          el("div", { class: "muted" }, `Next run: ${fmtSys(svc.next_run)}`),
+          el("div", { class: "muted" }, `Last run: ${fmtSys(svc.last_run)}${svc.last_result ? ` · result: ${svc.last_result}` : ""}`),
+          el("div", { class: "muted" }, "Log: ", el("code", {}, svc.log_command)),
+          el("div", { class: "toolbar", style: { marginTop: "8px" } },
+            el("button", { class: "btn small", onclick: () => api("/api/service/run", {}).then(() => toast("Background scan started")).catch((e) => toast(e.message)) }, "Run background scan now"),
+            el("button", { class: "btn small", onclick: () => save({ install_service: true }) }, "Repair service")))
+        : el("div", {}, el("div", { class: "muted" }, "Not installed yet."),
+          el("button", { class: "btn small primary", onclick: () => save({ install_service: true }) }, "Install background service")))),
+    el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("h2", {}, "Scanning & duplicates"),
+      row("Scanned folders", el("div", {}, (st.roots || ["/"]).join(", "), el("div", { class: "muted" }, "The whole system; virtual filesystems are skipped.")) ),
+      row("Folders to skip", excl, "e.g. a backup drive you never want to clean"),
+      row("Smallest file checked for duplicates", dup)),
+    el("button", { class: "btn primary", onclick: () => save() }, "Save settings"));
+}
+
 const OWNER_SCREEN = { model: "models", trash: "trash", venv: "envs", conda_env: "envs", node_modules: "envs", pylib: "libs",
   lang_lib: "libs", toolchain: "toolchains", cache: "caches", build: "caches", logs: "caches", temp: "caches", user: "files" };
 const RENDERERS = { overview: renderOverview, explorer: renderExplorer, files: renderFiles, dups: renderDups, envs: renderEnvs, libs: renderLibs,
-  toolchains: renderToolchains, models: renderModels, caches: renderCaches, trash: renderTrash, history: renderHistory };
+  toolchains: renderToolchains, models: renderModels, caches: renderCaches, trash: renderTrash, history: renderHistory,
+  settings: renderSettings };
 
 // ---------------------------------------------------------------- start
 renderNav();

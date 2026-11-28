@@ -1,0 +1,40 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from disk_cleaner import service
+
+
+class ServiceTests(unittest.TestCase):
+    def test_units_written_and_enabled(self):
+        calls = []
+
+        def fake(*args):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}), \
+                mock.patch.object(service, "_systemctl", side_effect=fake):
+            service.install(12)
+            d = os.path.join(tmp, "systemd", "user")
+            with open(os.path.join(d, "disk-cleaner-scan.timer")) as fh:
+                timer = fh.read()
+            with open(os.path.join(d, "disk-cleaner-scan.service")) as fh:
+                svc = fh.read()
+            self.assertIn("OnUnitActiveSec=12h", timer)
+            self.assertIn("OnBootSec=10min", timer)
+            self.assertIn("-m disk_cleaner scan --quiet", svc)
+            self.assertIn(f"PYTHONPATH={service.PACKAGE_ROOT}", svc)
+            self.assertIn("IOSchedulingClass=idle", svc)
+            self.assertIn(("enable", "--now", "disk-cleaner-scan.timer"), calls)
+            service.install(24, enable=False)
+            self.assertIn(("disable", "--now", "disk-cleaner-scan.timer"), calls)
+            service.uninstall()
+            self.assertEqual(os.listdir(d), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

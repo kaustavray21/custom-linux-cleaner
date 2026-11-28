@@ -20,9 +20,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
 from .classify import CATEGORY_LABELS, KINDS
-from .cli import ScanLock, load_settings, run_scan
+from .cli import ScanLock, load_settings, run_scan, save_settings
 from .scanner import Progress
-from . import models, trash
+from . import models, service, trash
 from .duplicates import DuplicateFinder
 from .store import Store, scan_db_path
 
@@ -124,6 +124,9 @@ class App:
             ("GET", "/api/caches"): self.caches,
             ("GET", "/api/models"): self.models,
             ("POST", "/api/models/ollama/delete"): self.ollama_delete,
+            ("GET", "/api/settings"): self.get_settings,
+            ("POST", "/api/settings"): self.set_settings,
+            ("POST", "/api/service/run"): self.service_run,
             ("GET", "/api/duplicates"): self.duplicates,
             ("POST", "/api/duplicates/start"): self.duplicates_start,
             ("POST", "/api/duplicates/cancel"): self.duplicates_cancel,
@@ -435,6 +438,42 @@ class App:
             raise ApiError(400, str(exc)) from exc
         trash.log_action("ollama_rm", path=f"ollama:{name}", how=how)
         return {"ok": True, "how": how}
+
+    # -- settings & background service -----------------------------------------
+    def get_settings(self, q, body):
+        try:
+            svc = service.status()
+        except (OSError, subprocess.SubprocessError) as exc:
+            svc = {"installed": False, "error": str(exc)}
+        return {"settings": load_settings(), "service": svc}
+
+    def set_settings(self, q, body):
+        current = load_settings()
+        new = dict(current)
+        if "auto_scan" in body:
+            new["auto_scan"] = bool(body["auto_scan"])
+        if "interval_hours" in body:
+            new["interval_hours"] = max(1, min(int(body["interval_hours"]), 24 * 30))
+        if "dup_min_size" in body:
+            new["dup_min_size"] = max(1, int(body["dup_min_size"]))
+        if "exclude" in body:
+            new["exclude"] = [os.path.abspath(os.path.expanduser(p.strip())) for p in body["exclude"] if p.strip()]
+        save_settings(new)
+        svc_msg = ""
+        if body.get("install_service") or (
+                new["auto_scan"] != current["auto_scan"] or new["interval_hours"] != current["interval_hours"]):
+            try:
+                svc_msg = service.install(new["interval_hours"], enable=new["auto_scan"])
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                raise ApiError(500, f"Settings saved, but the background service could not be updated: {exc}")
+        return {"settings": new, "service": svc_msg}
+
+    def service_run(self, q, body):
+        try:
+            service.run_now()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise ApiError(500, str(exc))
+        return {"ok": True}
 
     def _finder(self, min_size: int | None = None) -> DuplicateFinder:
         if min_size is None:
