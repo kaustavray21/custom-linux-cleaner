@@ -1,0 +1,406 @@
+"use strict";
+/* Disk Cleaner UI. Plain JS, no libraries: everything works offline. */
+
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+const $ = (sel, root = document) => root.querySelector(sel);
+
+// ---------------------------------------------------------------- utilities
+async function api(path, body) {
+  const opts = { headers: { "X-Token": TOKEN } };
+  if (body !== undefined) {
+    opts.method = "POST";
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function fmtBytes(n) {
+  if (n == null) return "–";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (Math.abs(n) >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return i === 0 ? `${n} B` : `${n.toFixed(n >= 100 ? 0 : 1)} ${units[i]}`;
+}
+const fmtNum = (n) => (n ?? 0).toLocaleString();
+const fmtPct = (x) => (x >= 0.1 ? Math.round(x * 100) : (x * 100).toFixed(1)) + "%";
+function fmtAge(ts) {
+  if (!ts) return "–";
+  const s = Date.now() / 1000 - ts;
+  if (s < 60) return "just now";
+  for (const [u, n] of [["year", 31536000], ["month", 2592000], ["day", 86400], ["hour", 3600], ["minute", 60]]) {
+    if (s >= n) { const v = Math.floor(s / n); return `${v} ${u}${v > 1 ? "s" : ""} ago`; }
+  }
+  return "";
+}
+const fmtDate = (ts) => (ts ? new Date(ts * 1000).toLocaleDateString() : "–");
+
+/** Tiny DOM builder: el("div", {class: "x", onclick: fn}, child, "text") */
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElementNS(
+    attrs.svg ? "http://www.w3.org/2000/svg" : "http://www.w3.org/1999/xhtml", tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "svg" || v == null || v === false) continue;
+    if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (k === "style" && typeof v === "object") Object.assign(node.style, v);
+    else node.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat(Infinity)) {
+    if (c == null || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+const svg = (tag, attrs = {}, ...children) => el(tag, { ...attrs, svg: true }, ...children);
+
+function toast(msg, ms = 3500) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (t.hidden = true), ms);
+}
+
+// ---------------------------------------------------------------- tooltip
+const tip = {
+  show(evt, html) {
+    const t = $("#tooltip");
+    t.replaceChildren(...html);
+    t.hidden = false;
+    this.move(evt);
+  },
+  move(evt) {
+    const t = $("#tooltip");
+    const x = Math.min(evt.clientX + 14, innerWidth - t.offsetWidth - 8);
+    const y = Math.min(evt.clientY + 14, innerHeight - t.offsetHeight - 8);
+    t.style.left = x + "px";
+    t.style.top = y + "px";
+  },
+  hide() { $("#tooltip").hidden = true; },
+};
+
+// ---------------------------------------------------------------- donut chart
+const SERIES = 8;
+/**
+ * slices: [{key, label, value, sub?}]; max 7 named slices + "Other".
+ * opts: {centerLabel, onSelect(slice)}
+ */
+function donut(slices, opts = {}) {
+  const total = slices.reduce((a, s) => a + s.value, 0);
+  let shown = slices.filter((s) => s.value > 0);
+  if (shown.length > SERIES) {
+    const keep = shown.slice(0, SERIES - 1);
+    const rest = shown.slice(SERIES - 1);
+    keep.push({ key: "__other", label: `Other (${rest.length})`, value: rest.reduce((a, s) => a + s.value, 0),
+      other: true, members: rest });
+    shown = keep;
+  }
+  const color = (i, s) => (s.other ? "var(--other)" : `var(--series-${i + 1})`);
+  const R = 96, r = 62, C = 110;
+  const g = svg("g");
+  const root = el("div", { class: "donut-wrap" });
+  const chart = el("div", { class: "donut" });
+  const legend = el("div", { class: "legend", role: "list" });
+  const paths = [], rows = [];
+
+  const highlight = (i) => {
+    chart.classList.toggle("dim", i != null);
+    paths.forEach((p, j) => p.classList.toggle("hot", j === i));
+    rows.forEach((b, j) => b.classList.toggle("hot", j === i));
+  };
+  const tipFor = (s) => [el("b", {}, s.label), `${fmtBytes(s.value)} · ${fmtPct(s.value / total)}`,
+    s.sub ? el("div", { class: "muted" }, s.sub) : null,
+    s.other ? el("div", { class: "muted" }, s.members.map((m) => m.label).join(", ")) : null];
+
+  let angle = -Math.PI / 2;
+  shown.forEach((s, i) => {
+    const frac = total ? s.value / total : 0;
+    const a0 = angle, a1 = angle + frac * Math.PI * 2;
+    angle = a1;
+    const large = a1 - a0 > Math.PI ? 1 : 0;
+    const p = (rad, a) => `${C + rad * Math.cos(a)} ${C + rad * Math.sin(a)}`;
+    const d = frac >= 0.9999
+      ? `M ${C} ${C - R} A ${R} ${R} 0 1 1 ${C - 0.01} ${C - R} L ${C - 0.01} ${C - r} A ${r} ${r} 0 1 0 ${C} ${C - r} Z`
+      : `M ${p(R, a0)} A ${R} ${R} 0 ${large} 1 ${p(R, a1)} L ${p(r, a1)} A ${r} ${r} 0 ${large} 0 ${p(r, a0)} Z`;
+    const path = svg("path", {
+      d, fill: color(i, s), stroke: "var(--surface-1)", "stroke-width": 2,
+      onmouseenter: (e) => { highlight(i); tip.show(e, tipFor(s)); },
+      onmousemove: (e) => tip.move(e),
+      onmouseleave: () => { highlight(null); tip.hide(); },
+      onclick: () => opts.onSelect && opts.onSelect(s),
+    });
+    paths.push(path);
+    g.append(path);
+    const row = el("button", {
+      role: "listitem", title: s.label,
+      onmouseenter: () => highlight(i), onmouseleave: () => highlight(null),
+      onclick: () => opts.onSelect && opts.onSelect(s),
+    }, el("span", { class: "sw", style: { background: color(i, s) } }), el("span", { class: "name" }, s.label),
+    el("span", { class: "num" }, fmtBytes(s.value)), el("span", { class: "num muted" }, fmtPct(total ? s.value / total : 0)));
+    rows.push(row);
+    legend.append(row);
+  });
+  g.append(
+    svg("text", { x: C, y: C, "text-anchor": "middle", class: "center-value" }, fmtBytes(total)),
+    svg("text", { x: C, y: C + 16, "text-anchor": "middle", class: "center-label" }, opts.centerLabel || "total"));
+  chart.append(svg("svg", { viewBox: "0 0 220 220", role: "img", "aria-label": opts.centerLabel || "chart" }, g));
+  root.append(chart, legend);
+  return root;
+}
+
+// ---------------------------------------------------------------- selection
+const selection = new Map(); // path -> {path, size, label, warn}
+
+function toggleSelect(item, on) {
+  if (on) selection.set(item.path, item);
+  else selection.delete(item.path);
+  renderSelbar();
+}
+function clearSelection() {
+  selection.clear();
+  document.querySelectorAll("input.sel").forEach((c) => (c.checked = false));
+  renderSelbar();
+}
+function renderSelbar() {
+  const bar = $("#selbar");
+  if (!selection.size) { bar.hidden = true; return; }
+  const total = [...selection.values()].reduce((a, s) => a + (s.size || 0), 0);
+  bar.hidden = false;
+  bar.replaceChildren(
+    el("strong", {}, `${selection.size} selected · ${fmtBytes(total)}`),
+    el("span", { class: "grow" }),
+    el("button", { class: "btn", onclick: clearSelection }, "Clear"),
+    el("button", { class: "btn primary", onclick: () => confirmDelete([...selection.values()], "trash") }, "Move to Trash"),
+    el("button", { class: "btn danger", onclick: () => confirmDelete([...selection.values()], "permanent") }, "Delete permanently"));
+}
+
+// ---------------------------------------------------------------- tables
+/**
+ * columns: [{key, label, cls, width, render(row), sort}], rows: [...]
+ * opts: {select: row => item|null, empty, actions(row)}
+ */
+function table(columns, rows, opts = {}) {
+  if (!rows.length) return el("div", { class: "empty" }, opts.empty || "Nothing here.");
+  const head = el("tr", {},
+    opts.select ? el("th", { class: "check" }) : null,
+    columns.map((c) => el("th", { class: c.cls || "", style: c.width ? { width: c.width } : null }, c.label)),
+    opts.actions ? el("th", { style: { width: opts.actionsWidth || "150px" } }) : null);
+  const body = el("tbody");
+  for (const row of rows) {
+    const item = opts.select ? opts.select(row) : null;
+    body.append(el("tr", {},
+      opts.select ? el("td", { class: "check" }, item ? el("input", {
+        type: "checkbox", class: "sel", checked: selection.has(item.path), "aria-label": "Select",
+        onchange: (e) => toggleSelect(item, e.target.checked) }) : null) : null,
+      columns.map((c) => el("td", { class: c.cls || "" }, c.render ? c.render(row) : row[c.key])),
+      opts.actions ? el("td", { class: "actions" }, opts.actions(row)) : null));
+  }
+  return el("table", {}, el("thead", {}, head), body);
+}
+
+const pathCell = (p) => el("span", { title: p }, p);
+function sizeCell(size, max) {
+  return el("div", {}, fmtBytes(size),
+    max ? el("div", { class: "sizebar" }, el("span", { style: { width: `${Math.max(1, (size / max) * 100)}%` } })) : null);
+}
+function openFolder(path) {
+  api("/api/open", { path }).catch((e) => toast(e.message));
+}
+function rowActions(path, size, label, extra = {}) {
+  return [
+    el("button", { class: "btn small", title: "Show in file manager", onclick: () => openFolder(path) }, "Open"), " ",
+    el("button", { class: "btn small", title: "Move to Trash",
+      onclick: () => confirmDelete([{ path, size, label, ...extra }], "trash") }, "Trash"),
+  ];
+}
+
+// ---------------------------------------------------------------- modal + delete
+function modal(...content) {
+  const back = $("#modal");
+  const box = el("div", { class: "modal", role: "dialog", "aria-modal": "true" }, ...content);
+  back.replaceChildren(box);
+  back.hidden = false;
+  const close = () => { back.hidden = true; back.replaceChildren(); };
+  back.onclick = (e) => { if (e.target === back) close(); };
+  return close;
+}
+
+function confirmDelete(items, mode) {
+  if (!items.length) return;
+  const total = items.reduce((a, s) => a + (s.size || 0), 0);
+  const risky = items.some((i) => i.warn) || total > 10 * 1024 ** 3 || mode === "permanent" && items.length > 50;
+  const input = risky ? el("input", { placeholder: "Type DELETE to confirm", "aria-label": "Confirmation" }) : null;
+  const permanent = mode === "permanent";
+  const close = modal(
+    el("h2", {}, permanent ? "Delete permanently?" : "Move to Trash?"),
+    el("div", {}, `${items.length} item${items.length > 1 ? "s" : ""} · ${fmtBytes(total)}`),
+    el("ul", {}, items.slice(0, 200).map((i) => el("li", {}, i.path, i.warn ? el("span", { class: "badge warn" }, ` ${i.warn}`) : null)),
+      items.length > 200 ? el("li", {}, `…and ${items.length - 200} more`) : null),
+    permanent
+      ? el("div", { class: "notice" }, "This cannot be undone. The files are removed immediately and the space is freed.")
+      : el("div", { class: "muted" }, "You can restore these from the Trash screen. Space is freed only when the Trash is emptied."),
+    input,
+    el("div", { class: "buttons" },
+      el("button", { class: "btn", onclick: () => close() }, "Cancel"),
+      el("button", {
+        class: permanent ? "btn danger" : "btn primary",
+        onclick: async (e) => {
+          if (input && input.value.trim() !== "DELETE") { input.focus(); return; }
+          e.target.disabled = true;
+          try {
+            const res = await api("/api/delete", { paths: items.map((i) => i.path), mode, confirm: input ? "DELETE" : "" });
+            close();
+            for (const i of items) selection.delete(i.path);
+            renderSelbar();
+            const failed = res.results.filter((r) => !r.ok);
+            toast(failed.length ? `${failed.length} failed: ${failed[0].error}`
+              : permanent ? `Deleted · ${fmtBytes(res.freed)} freed` : `Moved to Trash · ${fmtBytes(res.freed)}`, 6000);
+            refresh();
+          } catch (err) { e.target.disabled = false; toast(err.message); }
+        },
+      }, permanent ? "Delete permanently" : "Move to Trash")));
+  if (input) input.focus();
+}
+
+// ---------------------------------------------------------------- navigation
+const SCREENS = [
+  ["overview", "Overview"],
+];
+const state = { screen: "overview", params: {}, status: null, summary: null };
+
+function go(screen, params = {}) {
+  state.screen = screen;
+  state.params = params;
+  renderNav();
+  render();
+}
+function renderNav() {
+  $("#nav").replaceChildren(...SCREENS.map(([key, label]) => el("button", {
+    "aria-current": state.screen === key ? "page" : null, onclick: () => go(key) }, el("span", {}, label))));
+}
+
+async function render() {
+  const main = $("#main");
+  tip.hide();
+  if (!state.status) return;
+  if (!state.status.has_scan) {
+    main.replaceChildren(el("h1", {}, "Welcome"),
+      el("p", { class: "sub" }, "No scan yet. The first scan looks at the whole system and takes about a minute."),
+      state.status.scanning ? el("p", {}, "Scanning…") : el("button", { class: "btn primary", onclick: startScan }, "Scan now"));
+    return;
+  }
+  const fn = RENDERERS[state.screen];
+  try {
+    const node = await fn(state.params);
+    main.replaceChildren(node);
+  } catch (e) {
+    main.replaceChildren(el("div", { class: "empty" }, `Could not load this screen: ${e.message}`));
+  }
+}
+function refresh() { render(); }
+
+// ---------------------------------------------------------------- scan status
+async function startScan() {
+  try { await api("/api/scan", {}); toast("Scan started"); pollStatus(); }
+  catch (e) { toast(e.message); }
+}
+let lastScanSeen = null;
+async function pollStatus() {
+  clearTimeout(pollStatus.timer);
+  try {
+    const st = await api("/api/status");
+    const first = state.status == null;
+    state.status = st;
+    renderScanBox();
+    if (first || st.last_scan !== lastScanSeen) {
+      lastScanSeen = st.last_scan;
+      render();
+    }
+  } catch (e) { /* server going away */ }
+  const busy = state.status && (state.status.scanning || state.status.service_scanning);
+  pollStatus.timer = setTimeout(pollStatus, busy ? 1000 : 15000);
+}
+function renderScanBox() {
+  const st = state.status;
+  const box = $("#scan-box");
+  if (st.scanning) {
+    const p = st.progress;
+    box.replaceChildren(
+      el("div", {}, el("strong", {}, p.phase === "saving" ? "Saving…" : "Scanning…")),
+      el("div", { class: "progress-text" }, `${fmtNum(p.dirs)} folders · ${fmtNum(p.files)} files · ${fmtBytes(p.bytes)}`),
+      el("div", { class: "muted", title: p.current, style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, p.current),
+      el("button", { class: "btn small", onclick: () => api("/api/scan/cancel", {}) }, "Cancel"));
+    return;
+  }
+  box.replaceChildren(...[
+    el("div", {}, st.last_scan ? `Last scan: ${fmtAge(st.last_scan)}` : "Not scanned yet"),
+    st.service_scanning ? el("div", {}, "Background scan running…") : null,
+    st.error ? el("div", { class: "notice" }, st.error) : null,
+    el("button", { class: "btn primary", disabled: st.service_scanning, onclick: startScan }, "Rescan now")].filter(Boolean));
+}
+
+// ---------------------------------------------------------------- Overview
+async function renderOverview() {
+  const s = await api("/api/summary");
+  state.summary = s;
+  const mounts = s.mounts.map((m) => {
+    const pct = m.used / m.total;
+    return el("div", { class: "disk" },
+      el("div", { class: "row" }, el("strong", {}, m.path), el("span", { class: "muted" },
+        `${fmtBytes(m.used)} used of ${fmtBytes(m.total)} · `, el("strong", {}, `${fmtBytes(m.free)} free`))),
+      el("div", { class: `bar ${pct > 0.85 ? "warn" : ""}` }, el("span", { style: { width: `${pct * 100}%` } })));
+  });
+  const q = s.quick;
+  const tiles = [
+    ["Caches", q.cache, "caches", "Safe to clear; apps re-download what they need"],
+    ["Build output & bytecode", q.build, "caches", "__pycache__, build folders, tool caches"],
+    ["Trash", q.trash, "trash", "Freed only when emptied"],
+    [`Virtual envs (${q.venvs.count})`, q.venvs.bytes, "envs", "Python venvs and conda envs"],
+    ["node_modules", q.node_modules, "envs", "Reinstallable with npm install"],
+    ["Logs", q.logs, "caches", "/var/log and similar"],
+  ].map(([label, value, screen, hint]) => el("button", { class: "card tile", title: hint, onclick: () => go(screen) },
+    el("span", { class: "value" }, fmtBytes(value)), el("span", { class: "label" }, label)));
+
+  const maxItem = s.top_items[0]?.size || 1;
+  const maxFile = s.top_files[0]?.size || 1;
+  return el("div", {},
+    el("h1", {}, "Overview"),
+    el("p", { class: "sub" }, `Scanned ${fmtNum(s.scan.file_count)} files in ${fmtNum(s.scan.dir_count)} folders · `,
+      `${fmtBytes(s.scan.total_size)} counted · last scan ${fmtAge(s.scan.finished)}`,
+      s.scan.freed ? ` · ${fmtBytes(s.scan.freed)} cleaned since` : "",
+      s.scan.unreadable_count ? ` · ${fmtNum(s.scan.unreadable_count)} folders need administrator access` : ""),
+    el("div", { class: "card", style: { marginBottom: "16px" } }, mounts),
+    el("div", { class: "grid two", style: { marginBottom: "16px" } },
+      el("div", { class: "card" }, el("h2", {}, "What is using space"),
+        donut(s.by_owner.map((o) => ({ key: o.key, label: o.label, value: o.bytes }))
+          , { centerLabel: "on disk", onSelect: (sl) => go(OWNER_SCREEN[sl.key] || "explorer") })),
+      el("div", { class: "card" }, el("h2", {}, "Your files by type"),
+        donut(s.by_type.map((t) => ({ key: t.key, label: t.label, value: t.bytes, sub: `${fmtNum(t.count)} files` })),
+          { centerLabel: "your files", onSelect: (sl) => go("files", { category: sl.key === "__other" ? "" : sl.key }) }))),
+    el("div", { class: "grid four", style: { marginBottom: "16px" } }, tiles),
+    el("div", { class: "grid" },
+      el("div", { class: "card" }, el("h2", {}, "Biggest folders & libraries"),
+        table([
+          { label: "Name", width: "28%", cls: "name", render: (r) => el("span", { title: r.path }, r.label) },
+          { label: "Location", cls: "path", render: (r) => pathCell(r.path) },
+          { label: "Type", width: "190px", render: (r) => el("span", { class: "badge" }, r.kind_label) },
+          { label: "Size", cls: "num", width: "100px", render: (r) => sizeCell(r.size, maxItem) },
+        ], s.top_items, { select: (r) => ({ path: r.path, size: r.size, label: r.label }),
+          actions: (r) => rowActions(r.path, r.size, r.label) })),
+      el("div", { class: "card" }, el("h2", {}, "Biggest files"),
+        table([
+          { label: "File", cls: "path", render: (r) => pathCell(r.path) },
+          { label: "Type", width: "190px", render: (r) => el("span", { class: "badge" }, r.owner === "user" ? r.category_label : r.owner_label) },
+          { label: "Size", cls: "num", width: "100px", render: (r) => sizeCell(r.size, maxFile) },
+        ], s.top_files, { select: (r) => ({ path: r.path, size: r.size }), actions: (r) => rowActions(r.path, r.size) }))));
+}
+
+const OWNER_SCREEN = {};
+const RENDERERS = { overview: renderOverview };
+
+// ---------------------------------------------------------------- start
+renderNav();
+pollStatus();

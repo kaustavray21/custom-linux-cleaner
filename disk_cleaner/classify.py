@@ -172,6 +172,8 @@ _BUILD_DIRS = {"__pycache__": "Python bytecode", ".pytest_cache": "pytest cache"
 _PROJECT_MARKERS = {"setup.py", "pyproject.toml", "package.json", "Cargo.toml", "CMakeLists.txt",
                     "build.gradle", "build.gradle.kts", "pom.xml", "Makefile", "meson.build", "go.mod"}
 _SITE_DIRS = {"site-packages", "dist-packages"}
+_GENERIC_VENV_NAMES = {".venv", "venv", "env", ".env", "virtualenv", ".virtualenv", "pyenv"}
+_GENERIC_PARENTS = {"bin", "src", "lib", "backend", "server", "app", "api", "python", "envs"}
 
 
 def _pkg_name(dirname: str) -> str:
@@ -227,7 +229,13 @@ class Classifier:
         # Environments are recognised by their markers anywhere.
         if "pyvenv.cfg" in entries:
             ver = read_pyvenv_version(path)
-            project = parent_name if name in (".venv", "venv", "env", ".env") else name
+            project = name
+            if name in _GENERIC_VENV_NAMES:
+                # ".venv" / "venv" are named after the project folder they live in.
+                p = parent
+                while os.path.basename(p) in _GENERIC_PARENTS and os.path.dirname(p) != p:
+                    p = os.path.dirname(p)
+                project = os.path.basename(p) or name
             return Unit("venv", project, True, f"Python {ver}" if ver else "")
         if "conda-meta" in entries:
             if name in _CONDA_INSTALL_NAMES or "condabin" in entries:
