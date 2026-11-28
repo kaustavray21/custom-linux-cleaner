@@ -378,6 +378,8 @@ class Classifier:
             return Unit("logs", "/var/log", False)
         if path == "/var/cache":
             return Unit("cache", "/var/cache", False)
+        if path in ("/usr/share/ollama", "/var/lib/ollama"):
+            return Unit("model", "Ollama (system service)", False)
         if path in ("/var/lib/docker", "/var/lib/containerd"):
             return Unit("system", "Docker", False)
         if path == "/var/lib/snapd":

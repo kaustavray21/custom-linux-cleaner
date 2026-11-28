@@ -273,6 +273,7 @@ const SCREENS = [
   ["envs", "Environments"],
   ["libs", "Libraries"],
   ["toolchains", "Compilers & Interpreters"],
+  ["models", "AI Models"],
   ["caches", "Caches & Junk"],
   ["trash", "Trash"],
   ["history", "History"],
@@ -621,6 +622,41 @@ async function renderToolchains() {
       empty: "None found." })));
 }
 
+// ---------------------------------------------------------------- AI models
+async function renderModels() {
+  const r = await api("/api/models");
+  const max = Math.max(1, ...r.groups.flatMap((g) => g.items.map((i) => i.size)));
+  const ollamaDelete = (m) => {
+    const close = modal(el("h2", {}, `Remove Ollama model ${m.name}?`),
+      el("div", {}, `Frees about ${fmtBytes(m.freed_if_deleted)}`, m.freed_if_deleted < m.size ? " (some layers are shared with other models and are kept)." : "."),
+      el("div", { class: "muted" }, "Runs \u201collama rm\u201d. Ollama models don't go to the Trash; you can download it again with ollama pull."),
+      el("div", { class: "buttons" }, el("button", { class: "btn", onclick: () => close() }, "Cancel"),
+        el("button", { class: "btn danger", onclick: async (e) => {
+          e.target.disabled = true;
+          try { await api("/api/models/ollama/delete", { name: m.delete.id, root: m.delete.root }); close(); toast(`Removed ${m.name}`); render(); }
+          catch (err) { close(); toast(err.message, 8000); }
+        } }, "Remove model")));
+  };
+  return el("div", {},
+    el("h1", {}, "AI Models"),
+    el("p", { class: "sub" }, `${fmtBytes(r.total)} of locally stored models: Hugging Face, Ollama, LM Studio, model caches and model files anywhere on disk.`),
+    el("div", { class: "card", style: { marginBottom: "16px" } },
+      donut(r.groups.map((g) => ({ key: g.source, label: g.source, value: g.size, sub: `${g.items.length} items` })), { centerLabel: "models" })),
+    r.groups.filter((g) => g.items.length).map((g) => el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("h2", {}, `${g.source} · ${fmtBytes(g.size)}`),
+      table([
+        { label: "Model", cls: "name", width: "30%", render: (m) => el("span", { title: m.path }, m.name) },
+        { label: "Details", cls: "path", render: (m) => pathCell(m.detail || m.path) },
+        { label: "Last change", width: "120px", render: (m) => fmtAge(m.mtime) },
+        { label: "Size", cls: "num", width: "110px", render: (m) => sizeCell(m.size, max) },
+      ], g.items, {
+        select: (m) => (m.delete.kind === "path" ? { path: m.path, size: m.size } : null),
+        actions: (m) => m.delete.kind === "ollama"
+          ? el("button", { class: "btn small", onclick: () => ollamaDelete(m) }, "Remove")
+          : rowActions(m.path, m.size, m.name),
+      }))));
+}
+
 // ---------------------------------------------------------------- Caches & junk
 async function renderCaches() {
   const r = await api("/api/caches");
@@ -750,10 +786,10 @@ async function renderHistory() {
     ], h.items, { empty: "Nothing yet." })));
 }
 
-const OWNER_SCREEN = { trash: "trash", venv: "envs", conda_env: "envs", node_modules: "envs", pylib: "libs",
+const OWNER_SCREEN = { model: "models", trash: "trash", venv: "envs", conda_env: "envs", node_modules: "envs", pylib: "libs",
   lang_lib: "libs", toolchain: "toolchains", cache: "caches", build: "caches", logs: "caches", temp: "caches", user: "files" };
 const RENDERERS = { overview: renderOverview, explorer: renderExplorer, files: renderFiles, envs: renderEnvs, libs: renderLibs,
-  toolchains: renderToolchains, caches: renderCaches, trash: renderTrash, history: renderHistory };
+  toolchains: renderToolchains, models: renderModels, caches: renderCaches, trash: renderTrash, history: renderHistory };
 
 // ---------------------------------------------------------------- start
 renderNav();

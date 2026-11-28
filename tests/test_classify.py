@@ -110,6 +110,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(self.kind("/usr/local/cuda-12.4"), "toolchain")
         self.assertEqual(self.kind("/home/linuxbrew/.linuxbrew/Cellar/python@3.13"), "toolchain")
         self.assertIsNone(self.kind("/home/linuxbrew/.linuxbrew/Cellar/jq"))
+        self.assertEqual(self.kind("/usr/share/ollama"), "model")
         self.assertIsNone(self.kind("/home"))
         self.assertIsNone(self.kind("/mnt"))
 

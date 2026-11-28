@@ -11,6 +11,7 @@ import mimetypes
 import os
 import secrets
 import shutil
+import subprocess
 import threading
 import time
 import traceback
@@ -21,7 +22,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from .classify import CATEGORY_LABELS, KINDS
 from .cli import ScanLock, load_settings, run_scan
 from .scanner import Progress
-from . import trash
+from . import models, trash
 from .store import Store, scan_db_path
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -118,6 +119,8 @@ class App:
             ("GET", "/api/libs"): self.libs,
             ("GET", "/api/toolchains"): self.toolchains,
             ("GET", "/api/caches"): self.caches,
+            ("GET", "/api/models"): self.models,
+            ("POST", "/api/models/ollama/delete"): self.ollama_delete,
             ("POST", "/api/delete"): self.delete,
             ("GET", "/api/trash"): self.trash_list,
             ("POST", "/api/trash/restore"): self.trash_restore,
@@ -413,6 +416,19 @@ class App:
         return {"caches": caches, "build_groups": sorted(groups.values(), key=lambda g: -g["size"]),
                 "logs": logs, "cache_total": sum(c["size"] for c in caches)}
 
+    def models(self, q, body):
+        self.need_scan()
+        return models.all_models(self.store)
+
+    def ollama_delete(self, q, body):
+        name, root = body.get("name", ""), body.get("root", "")
+        try:
+            how = models.delete_ollama_model(name, root)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise ApiError(400, str(exc)) from exc
+        trash.log_action("ollama_rm", path=f"ollama:{name}", how=how)
+        return {"ok": True, "how": how}
+
     # -- deleting ------------------------------------------------------------
     BIG_DELETE = 10 * 1024 ** 3
 
@@ -507,7 +523,6 @@ class App:
         return {"items": trash.read_log()}
 
     def open_path(self, q, body):
-        import subprocess
         path = body.get("path", "")
         if not path or not os.path.lexists(path):
             raise ApiError(404, "It no longer exists.")
