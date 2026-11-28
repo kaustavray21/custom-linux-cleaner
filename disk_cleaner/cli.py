@@ -1,4 +1,4 @@
-"""Command line: ``python3 -m disk_cleaner [scan|gui]``."""
+"""Command line: ``python3 -m disk_cleaner [scan|ai-review|ai-status|gui]``."""
 
 from __future__ import annotations
 
@@ -107,15 +107,82 @@ def cmd_scan(args) -> int:
         lock.release()
 
 
+def cmd_ai_review(args) -> int:
+    from .ai import advisor
+    from .ai.config import ai_settings
+    from .ai.gemini import GeminiError
+    from .store import Store
+    settings = ai_settings()
+    if not settings["enabled"] or (args.daily and not settings["auto_review"]):
+        if not args.quiet:
+            print("AI Advisor is turned off in Settings.")
+        return 0
+    if args.daily and advisor.daily_done_today():
+        if not args.quiet:
+            print("Today's AI review already exists.")
+        return 0
+    store = Store()
+    try:
+        report = advisor.Advisor(store).review(kind="daily" if args.daily else "manual", focus=args.folder)
+    except (advisor.AdvisorError, GeminiError) as exc:
+        print(f"AI review failed: {exc}", file=sys.stderr)
+        return 1
+    trash_n = sum(1 for s in report["suggestions"] if s["action"] == "trash")
+    review_n = len(report["suggestions"]) - trash_n
+    print(f"AI review saved ({report['requests']} request(s)): {trash_n} to trash "
+          f"({human(report['trash_bytes'])}), {review_n} to review.")
+    if not args.quiet:
+        print("\n" + report["summary"] + "\n")
+        for s in report["suggestions"]:
+            print(f"  [{s['action']:6}] {human(s['size']):>9}  {s['path']}\n             {s['reason']}")
+    if args.daily and settings["notify"]:
+        advisor.notify(report)
+    return 0
+
+
+def cmd_ai_status(args) -> int:
+    from .ai import advisor
+    from .ai.budget import Budget
+    from .ai.config import ai_settings, api_key, key_source
+    from .ai.gemini import Gemini, GeminiError
+    settings = ai_settings()
+    b = Budget(settings["daily_cap"])
+    st = b.status()
+    print(f"AI Advisor: {'on' if settings['enabled'] else 'off'} · daily review "
+          f"{'on' if settings['auto_review'] else 'off'} · model {settings['model']}")
+    print(f"API key: {'found in ' + key_source() if key_source() else 'MISSING (add GEMINI_API_KEY to .env)'}")
+    print(f"Requests today: {st['used']}/{st['cap']}" + (" (quota exhausted)" if st["exhausted"] else ""))
+    latest = advisor.load_report()
+    print(f"Latest report: {time.strftime('%Y-%m-%d %H:%M', time.localtime(latest['created']))}" if latest
+          else "Latest report: none yet")
+    if args.check_model and api_key():
+        try:
+            ok = Gemini(api_key(), settings["model"], b).check_model()
+            print(f"Model {settings['model']}: {'available' if ok else 'NOT FOUND'}")
+        except GeminiError as exc:
+            print(f"Model check failed: {exc}")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="disk-cleaner", description="See and clean up disk usage.")
     sub = parser.add_subparsers(dest="cmd")
     p_scan = sub.add_parser("scan", help="scan the system now (used by the background service)")
     p_scan.add_argument("--root", action="append", help="folder to scan (default: from settings, '/')")
     p_scan.add_argument("--quiet", action="store_true", help="no progress output")
+    p_ai = sub.add_parser("ai-review", help="ask the AI Advisor for delete suggestions and a summary")
+    p_ai.add_argument("--daily", action="store_true", help="daily run: skip if already done today, notify")
+    p_ai.add_argument("--folder", help="review one folder instead of the whole system")
+    p_ai.add_argument("--quiet", action="store_true", help="only print a one-line result")
+    p_st = sub.add_parser("ai-status", help="show AI Advisor settings, key and today's request count")
+    p_st.add_argument("--check-model", action="store_true", help="verify the model id with Google (free)")
     sub.add_parser("gui", help="open the desktop window (default)")
     args = parser.parse_args(argv)
     if args.cmd == "scan":
         return cmd_scan(args)
+    if args.cmd == "ai-review":
+        return cmd_ai_review(args)
+    if args.cmd == "ai-status":
+        return cmd_ai_status(args)
     from .app import main as gui_main
     return gui_main()

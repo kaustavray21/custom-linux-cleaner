@@ -124,5 +124,17 @@ class AdvisorTests(unittest.TestCase):
         self.assertFalse(os.path.exists(old))
 
 
+
+class CliTests(unittest.TestCase):
+    def test_daily_review_is_noop_when_disabled(self):
+        from disk_cleaner import cli
+        from disk_cleaner.ai.config import save_ai_settings
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"DISK_CLEANER_DATA": tmp, "DISK_CLEANER_GEMINI_URL": "http://127.0.0.1:9"}):
+            save_ai_settings({"auto_review": False})
+            self.assertEqual(cli.main(["ai-review", "--daily", "--quiet"]), 0)
+            self.assertEqual(os.listdir(advisor.reports_dir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

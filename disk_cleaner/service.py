@@ -2,7 +2,8 @@
 
 Writes two unit files into ~/.config/systemd/user:
 
-* disk-cleaner-scan.service - runs ``python3 -m disk_cleaner scan`` once, at idle priority
+* disk-cleaner-scan.service - runs ``python3 -m disk_cleaner scan`` once, at idle priority,
+  then ``ai-review --daily`` (a no-op when the AI Advisor is off or already ran today)
 * disk-cleaner-scan.timer   - starts it 10 minutes after login/boot and then every N hours
 """
 
@@ -40,6 +41,7 @@ Description=Disk Cleaner background scan
 Type=oneshot
 Environment={_quote("PYTHONPATH=" + package_root)}
 ExecStart={_quote(python_bin())} -m disk_cleaner scan --quiet
+ExecStartPost=-{_quote(python_bin())} -m disk_cleaner ai-review --daily --quiet
 Nice=19
 IOSchedulingClass=idle
 CPUSchedulingPolicy=idle

@@ -27,6 +27,8 @@ class ServiceTests(unittest.TestCase):
             self.assertIn("OnUnitActiveSec=12h", timer)
             self.assertIn("OnBootSec=10min", timer)
             self.assertIn("-m disk_cleaner scan --quiet", svc)
+            self.assertIn("ExecStartPost=-", svc)
+            self.assertIn("-m disk_cleaner ai-review --daily --quiet", svc)
             self.assertIn(f'Environment="PYTHONPATH={service.PACKAGE_ROOT}"', svc)
             self.assertIn("IOSchedulingClass=idle", svc)
             self.assertIn(("enable", "--now", "disk-cleaner-scan.timer"), calls)
