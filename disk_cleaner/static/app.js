@@ -268,6 +268,7 @@ function confirmDelete(items, mode) {
 // ---------------------------------------------------------------- navigation
 const SCREENS = [
   ["overview", "Overview"],
+  ["advisor", "AI Advisor"],
   ["explorer", "Explorer"],
   ["files", "Your Files"],
   ["dups", "Duplicates"],
@@ -413,6 +414,103 @@ async function renderOverview() {
         ], s.top_files, { select: (r) => ({ path: r.path, size: r.size }), actions: (r) => rowActions(r.path, r.size) }))));
 }
 
+// ---------------------------------------------------------------- AI Advisor
+async function askAi(folder) {
+  try {
+    await api("/api/ai/review", folder ? { folder } : {});
+    toast(folder ? "Asking the AI about this folder…" : "AI review started…");
+    go("advisor");
+  } catch (e) { toast(e.message, 8000); }
+}
+const fmtTime = (ts) => new Date(ts * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+
+async function renderAdvisor(params) {
+  const st = await api("/api/ai/status");
+  const reports = (await api("/api/ai/reports")).items;
+  const wanted = params.id || st.last_id;
+  const report = wanted ? await api(`/api/ai/report?id=${encodeURIComponent(wanted)}`).catch(() => st.latest) : st.latest;
+  if (st.running) setTimeout(() => state.screen === "advisor" && render(), 2000);
+
+  const b = st.budget;
+  const canAsk = st.key_found && st.settings.enabled && !st.running && b.left > 0;
+  const picker = reports.length > 1 ? el("select", { "aria-label": "Past reports",
+    onchange: (e) => go("advisor", { id: e.target.value }) }, reports.map((r) => el("option", {
+      value: r.id, selected: report && r.id === report.id },
+    `${fmtTime(r.created)} · ${r.kind === "folder" ? "folder" : r.kind}${r.count ? ` · ${r.count} suggestions` : ""}`))) : null;
+
+  const notices = [
+    !st.key_found ? el("div", { class: "notice" }, "No Gemini API key found. Add ", el("code", {}, "GEMINI_API_KEY=…"),
+      " to the .env file in the app folder, then reopen this screen.") : null,
+    !st.settings.enabled ? el("div", { class: "notice" }, "The AI Advisor is turned off in Settings.") : null,
+    st.error ? el("div", { class: "notice" }, st.error) : null,
+    b.left <= 0 ? el("div", { class: "notice" }, `Today's AI requests are used up. They reset ${fmtTime(b.resets_at)}.`) : null,
+  ].filter(Boolean);
+
+  const head = el("div", {},
+    el("h1", {}, "AI Advisor"),
+    el("p", { class: "sub" }, `${st.settings.model} · ${b.used} / ${b.cap} requests used today · `,
+      st.settings.auto_review ? "reviews automatically after the daily background scan" : "daily review off",
+      ". Only names, sizes and dates are sent, never file contents."),
+    el("div", { class: "toolbar" },
+      el("button", { class: "btn primary", disabled: !canAsk, onclick: () => askAi(), title: "Uses 1–3 requests" },
+        st.running ? "Reviewing…" : "Ask again"),
+      picker, el("span", { style: { flex: 1 } }),
+      report ? el("span", { class: "muted" }, `Report from ${fmtTime(report.created)}`) : null),
+    notices.length ? el("div", { style: { display: "grid", gap: "8px", marginBottom: "16px" } }, notices) : null);
+
+  if (st.running) {
+    head.append(el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("strong", {}, st.focus ? `Reviewing ${st.focus}…` : "Reviewing the whole system…"),
+      el("div", { class: "muted" }, "Checking candidates locally, then asking Gemini. This takes 10–60 seconds.")));
+  }
+  if (!report) {
+    return el("div", {}, head, el("div", { class: "card" }, el("div", { class: "empty" },
+      "No AI review yet. Press “Ask again” to get your first summary and suggestions.")));
+  }
+
+  const keepBtn = (s) => el("button", { class: "btn small", title: "Don't suggest this again",
+    onclick: async () => { await api("/api/ai/keep", { path: s.path, keep: true }); toast("Won't suggest it again"); render(); } }, "Keep");
+  const badges = (s) => el("div", {},
+    el("span", { class: `badge ${s.risk === "safe" ? "good" : "warn"}` }, s.risk === "safe" ? "safe" : "caution"), " ",
+    el("span", { class: "badge" }, `${s.confidence} confidence`));
+  const cols = (max) => [
+    { label: "Item", render: (s) => el("div", {}, el("div", { class: "pathline", title: s.path }, el("span", {}, s.path + (s.is_dir ? "/" : ""))),
+      el("div", { class: "muted reason", title: s.signals.join("\n") }, s.reason)) },
+    { label: "Type", width: "170px", render: (s) => el("span", { class: "badge" }, s.kind) },
+    { label: "Assessment", width: "130px", render: badges },
+    { label: "Size", cls: "num", width: "100px", render: (s) => sizeCell(s.size, max) },
+  ];
+  const toTrash = report.suggestions.filter((s) => s.action === "trash");
+  const toReview = report.suggestions.filter((s) => s.action === "review");
+  const max = Math.max(1, ...report.suggestions.map((s) => s.size));
+  const opts = { select: (s) => ({ path: s.path, size: s.size, warn: s.warn }), actionsWidth: "190px",
+    actions: (s) => [el("button", { class: "btn small", onclick: () => openFolder(s.path) }, "Open"), " ", keepBtn(s), " ",
+      el("button", { class: "btn small", onclick: () => confirmDelete([{ path: s.path, size: s.size, warn: s.warn }], "trash") }, "Trash")] };
+  const selectAll = () => { toTrash.forEach((s) => selection.set(s.path, { path: s.path, size: s.size, warn: s.warn })); renderSelbar(); render(); };
+
+  return el("div", {}, head,
+    el("div", { class: "card ai-summary", style: { marginBottom: "16px" } },
+      el("h2", {}, report.focus ? `About ${report.focus}` : "Today's summary"),
+      el("p", {}, report.summary || "No summary."),
+      report.highlights.length ? el("ul", {}, report.highlights.map((h) => el("li", {}, h))) : null,
+      report.growth?.length ? el("div", {}, el("strong", {}, "Grew since the last review"),
+        el("ul", {}, report.growth.map((g) => el("li", {}, `${g.path}: +${fmtBytes(g.grew_by)} (now ${fmtBytes(g.now)})${g.new ? " · new" : ""}`)))) : null),
+    el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("div", { class: "toolbar" }, el("h2", { style: { margin: 0, flex: 1 } },
+        `Suggested to move to Trash · ${fmtBytes(report.trash_bytes)}`),
+        toTrash.length ? el("button", { class: "btn small", onclick: selectAll }, "Select all") : null),
+      table(cols(max), toTrash, { ...opts, empty: "Nothing the AI is confident about." })),
+    el("div", { class: "card", style: { marginBottom: "16px" } }, el("h2", {}, "Worth a look"),
+      el("p", { class: "muted" }, "Possibly deletable, but check first: personal files, things in use or with unsaved git work."),
+      table(cols(max), toReview, { ...opts, empty: "Nothing to review." })),
+    el("p", { class: "muted" }, `${report.candidates} candidates checked locally · ${report.requests} AI request(s)`,
+      report.dropped ? ` · ${report.dropped} suggestion(s) dropped by safety checks` : ""),
+    st.keep.length ? el("details", { class: "group" }, el("summary", {}, el("strong", {}, `Never suggest (${st.keep.length})`)),
+      el("div", {}, table([{ label: "Path", cls: "path", render: (p) => pathCell(p) }], st.keep, {
+        actions: (p) => el("button", { class: "btn small", onclick: async () => {
+          await api("/api/ai/keep", { path: p, keep: false }); render(); } }, "Remove") }))) : null);
+}
+
 // ---------------------------------------------------------------- Explorer
 async function renderExplorer(params) {
   const t = await api("/api/tree" + (params.path ? `?path=${encodeURIComponent(params.path)}` : ""));
@@ -441,7 +539,9 @@ async function renderExplorer(params) {
     el("p", { class: "sub" }, `${fmtBytes(node.size)} · ${fmtNum(node.count)} files · `,
       node.unit ? el("span", { class: "badge" }, node.unit.kind_label) : el("span", { class: "badge" }, node.owner_label),
       node.unit?.detail ? ` ${node.unit.detail}` : "",
-      ` · newest change ${fmtAge(node.newest)}`),
+      ` · newest change ${fmtAge(node.newest)} · `,
+      el("button", { class: "btn small", title: "Uses 1–2 of today's AI requests",
+        onclick: () => askAi(node.path) }, "Ask AI about this folder")),
     el("div", { class: "card", style: { marginBottom: "16px" } },
       slices.length ? donut(slices, { centerLabel: node.name, onSelect: (sl) => sl.dir && open(sl.dir.path) })
         : el("div", { class: "empty" }, "Empty folder")),
@@ -862,6 +962,12 @@ async function renderHistory() {
 // ---------------------------------------------------------------- Settings
 async function renderSettings() {
   const { settings: st, service: svc } = await api("/api/settings");
+  const ai = await api("/api/ai/status");
+  const aiOn = el("input", { type: "checkbox", checked: ai.settings.enabled });
+  const aiDaily = el("input", { type: "checkbox", checked: ai.settings.auto_review });
+  const aiNotify = el("input", { type: "checkbox", checked: ai.settings.notify });
+  const aiModel = el("input", { value: ai.settings.model, style: { padding: "6px 10px", border: "1px solid var(--border)", borderRadius: "8px", background: "var(--surface-2)", width: "280px" } });
+  const aiCap = el("select", {}, [3, 5, 10, 15, 18, 20].map((n) => el("option", { value: n, selected: ai.settings.daily_cap === n }, `${n} requests / day`)));
   const auto = el("input", { type: "checkbox", id: "auto", checked: st.auto_scan });
   const hours = el("select", { id: "hours" }, [6, 12, 24, 48, 72, 168].map((h) =>
     el("option", { value: h, selected: st.interval_hours === h }, h < 48 ? `Every ${h} hours` : `Every ${h / 24} days`)));
@@ -873,6 +979,8 @@ async function renderSettings() {
     try {
       await api("/api/settings", { auto_scan: auto.checked, interval_hours: +hours.value, dup_min_size: +dup.value,
         exclude: excl.value.split("\n"), ...extra });
+      await api("/api/ai/settings", { enabled: aiOn.checked, auto_review: aiDaily.checked, notify: aiNotify.checked,
+        model: aiModel.value, daily_cap: +aiCap.value });
       toast("Settings saved");
       render();
     } catch (e) { toast(e.message, 8000); }
@@ -902,12 +1010,21 @@ async function renderSettings() {
       row("Scanned folders", el("div", {}, (st.roots || ["/"]).join(", "), el("div", { class: "muted" }, "The whole system; virtual filesystems are skipped.")) ),
       row("Folders to skip", excl, "e.g. a backup drive you never want to clean"),
       row("Smallest file checked for duplicates", dup)),
+    el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("h2", {}, "AI Advisor (Gemini)"),
+      row("API key", ai.key_found ? el("div", {}, "Found", el("div", { class: "muted" }, ai.key_source))
+        : el("div", { class: "notice" }, "Missing: add GEMINI_API_KEY=… to the .env file in the app folder.")),
+      row("AI Advisor", el("label", {}, aiOn, " Turn on AI suggestions"), "Sends file names, sizes and dates to Google — never contents"),
+      row("Daily review", el("label", {}, aiDaily, " Review after the daily background scan"), "Uses 1–3 requests per day"),
+      row("Notification", el("label", {}, aiNotify, " Show a desktop notification after the daily review")),
+      row("Model", aiModel, "Default gemini-3.5-flash-lite"),
+      row("Daily request limit", aiCap, `Free tier allows 20/day · used today: ${ai.budget.used}`)),
     el("button", { class: "btn primary", onclick: () => save() }, "Save settings"));
 }
 
 const OWNER_SCREEN = { model: "models", trash: "trash", venv: "envs", conda_env: "envs", node_modules: "envs", pylib: "libs",
   lang_lib: "libs", toolchain: "toolchains", cache: "caches", build: "caches", logs: "caches", temp: "caches", user: "files" };
-const RENDERERS = { overview: renderOverview, explorer: renderExplorer, files: renderFiles, dups: renderDups, envs: renderEnvs, libs: renderLibs,
+const RENDERERS = { overview: renderOverview, advisor: renderAdvisor, explorer: renderExplorer, files: renderFiles, dups: renderDups, envs: renderEnvs, libs: renderLibs,
   toolchains: renderToolchains, models: renderModels, caches: renderCaches, trash: renderTrash, history: renderHistory,
   settings: renderSettings };
 
