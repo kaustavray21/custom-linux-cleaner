@@ -269,6 +269,7 @@ function confirmDelete(items, mode) {
 const SCREENS = [
   ["overview", "Overview"],
   ["explorer", "Explorer"],
+  ["files", "Your Files"],
   ["trash", "Trash"],
   ["history", "History"],
 ];
@@ -363,7 +364,7 @@ async function renderOverview() {
     ["Trash", q.trash, "trash", "Freed only when emptied"],
     [`Virtual envs (${q.venvs.count})`, q.venvs.bytes, "envs", "Python venvs and conda envs"],
     ["node_modules", q.node_modules, "envs", "Reinstallable with npm install"],
-    ["Logs", q.logs, "caches", "/var/log and similar"],
+    ["Logs", q.logs, "explorer", "/var/log and similar"],
   ].map(([label, value, screen, hint]) => el("button", { class: "card tile", title: hint, onclick: () => go(screen) },
     el("span", { class: "value" }, fmtBytes(value)), el("span", { class: "label" }, label)));
 
@@ -453,6 +454,73 @@ async function renderExplorer(params) {
       t.other_files.count ? el("div", { class: "more muted" },
         `${fmtNum(t.other_files.count)} more files in this folder (${fmtBytes(t.other_files.size)}) are part of `,
         `${node.owner_label.toLowerCase()} or too small to list.`) : null));
+}
+
+// ---------------------------------------------------------------- Your Files
+const QUICK_FILTERS = {
+  images: [["JPEG", "jpg,jpeg,jpe,jfif"], ["PNG", "png"], ["RAW", "cr2,cr3,nef,arw,dng,orf,rw2,raf,raw"]],
+  datasets: [["CSV", "csv"], ["Parquet", "parquet"], ["Pickle", "pkl,pickle"], ["NumPy", "npy,npz"], ["Excel", "xlsx,xls"]],
+  archives: [["tar", "tar"], ["tar.gz / tgz", "tar.gz,tgz"], ["zip", "zip"], ["7z / rar", "7z,rar"]],
+  documents: [["Slides", "ppt,pptx,odp,key"], ["Word", "doc,docx,odt"], ["Text", "txt,md"]],
+  videos: [["MP4", "mp4,m4v"], ["MKV", "mkv"], ["MOV", "mov"]],
+};
+async function renderFiles(params) {
+  const p = { category: "", ext: "", q: "", sort: "size", offset: 0, min_size: "", older: "", ...params };
+  const qs = new URLSearchParams({ category: p.category, ext: p.ext, q: p.q, sort: p.sort, offset: p.offset,
+    limit: 200, min_size: p.min_size, older_than_days: p.older });
+  const r = await api("/api/files?" + qs);
+  const set = (changes) => go("files", { ...p, offset: 0, ...changes });
+
+  const tabs = el("div", { class: "tabs", role: "tablist" },
+    el("button", { role: "tab", "aria-selected": !p.category, onclick: () => set({ category: "", ext: "" }) }, "All"),
+    r.categories.map((c) => el("button", { role: "tab", "aria-selected": p.category === c.key,
+      onclick: () => set({ category: c.key, ext: "" }) }, `${c.label} · ${fmtBytes(c.bytes)}`)));
+  const quick = (QUICK_FILTERS[p.category] || []);
+  const search = el("input", { type: "search", placeholder: "Search in path…", value: p.q,
+    onkeydown: (e) => { if (e.key === "Enter") set({ q: e.target.value }); } });
+  const extSel = el("select", { "aria-label": "Extension", onchange: (e) => set({ ext: e.target.value }) },
+    el("option", { value: "" }, "All extensions"),
+    quick.map(([label, v]) => el("option", { value: v, selected: p.ext === v }, label)),
+    r.exts.filter((e) => e.ext).map((e) => el("option", { value: e.ext, selected: p.ext === e.ext },
+      `.${e.ext} (${fmtNum(e.n)} · ${fmtBytes(e.b)})`)));
+  const sortSel = el("select", { "aria-label": "Sort", onchange: (e) => set({ sort: e.target.value }) },
+    [["size", "Largest first"], ["mtime", "Oldest first"], ["newest", "Newest first"], ["name", "Name"]]
+      .map(([v, l]) => el("option", { value: v, selected: p.sort === v }, l)));
+  const sizeSel = el("select", { "aria-label": "Minimum size", onchange: (e) => set({ min_size: e.target.value }) },
+    [["", "Any size"], [1024 ** 2, "≥ 1 MB"], [10 * 1024 ** 2, "≥ 10 MB"], [100 * 1024 ** 2, "≥ 100 MB"], [1024 ** 3, "≥ 1 GB"]]
+      .map(([v, l]) => el("option", { value: v, selected: String(p.min_size) === String(v) }, l)));
+  const ageSel = el("select", { "aria-label": "Age", onchange: (e) => set({ older: e.target.value }) },
+    [["", "Any age"], ["90", "Not changed in 3 months"], ["365", "Not changed in a year"], ["730", "Not changed in 2 years"]]
+      .map(([v, l]) => el("option", { value: v, selected: p.older === v }, l)));
+  const max = r.rows[0]?.size || 1;
+  const pageInfo = `${fmtNum(p.offset + 1)}–${fmtNum(p.offset + r.rows.length)} of ${fmtNum(r.count)}`;
+  const selectPage = el("button", { class: "btn small", onclick: () => {
+    r.rows.forEach((row) => selection.set(row.path, { path: row.path, size: row.size }));
+    renderSelbar(); render();
+  } }, "Select all on this page");
+
+  return el("div", {},
+    el("h1", {}, "Your Files"),
+    el("p", { class: "sub" }, "Your own files by type. Files inside libraries, environments, apps and caches are not listed here — they are counted as one item on the other screens."),
+    tabs,
+    quick.length ? el("div", { class: "toolbar" }, el("span", { class: "muted" }, "Quick filter:"),
+      el("button", { class: "btn small" + (p.ext ? "" : " primary"), onclick: () => set({ ext: "" }) }, "All"),
+      quick.map(([label, v]) => el("button", { class: "btn small" + (p.ext === v ? " primary" : ""), onclick: () => set({ ext: v }) }, label))) : null,
+    el("div", { class: "toolbar" }, search, extSel, sizeSel, ageSel, sortSel),
+    el("div", { class: "toolbar" }, el("strong", {}, `${fmtNum(r.count)} files · ${fmtBytes(r.bytes)}`),
+      el("span", { style: { flex: 1 } }), r.rows.length ? selectPage : null),
+    el("div", { class: "card" },
+      table([
+        { label: "Name", cls: "name", width: "26%", render: (row) => el("span", { title: row.name }, row.name) },
+        { label: "Folder", cls: "path", render: (row) => pathCell(row.path.slice(0, row.path.length - row.name.length - 1)) },
+        { label: "Modified", width: "110px", render: (row) => fmtDate(row.mtime) },
+        { label: "Size", cls: "num", width: "110px", render: (row) => sizeCell(row.size, max) },
+      ], r.rows, { select: (row) => ({ path: row.path, size: row.size }),
+        actions: (row) => rowActions(row.path, row.size, row.name), empty: "No files match." }),
+      r.count > r.limit ? el("div", { class: "toolbar more" },
+        el("button", { class: "btn small", disabled: p.offset === 0, onclick: () => go("files", { ...p, offset: Math.max(0, p.offset - r.limit) }) }, "← Previous"),
+        el("span", { class: "muted" }, pageInfo),
+        el("button", { class: "btn small", disabled: p.offset + r.limit >= r.count, onclick: () => go("files", { ...p, offset: p.offset + r.limit }) }, "Next →")) : null));
 }
 
 // ---------------------------------------------------------------- Trash
@@ -549,7 +617,8 @@ async function renderHistory() {
 }
 
 const OWNER_SCREEN = { trash: "trash" };
-const RENDERERS = { overview: renderOverview, explorer: renderExplorer, trash: renderTrash, history: renderHistory };
+const RENDERERS = { overview: renderOverview, explorer: renderExplorer, files: renderFiles, trash: renderTrash,
+  history: renderHistory };
 
 // ---------------------------------------------------------------- start
 renderNav();

@@ -113,6 +113,7 @@ class App:
             ("POST", "/api/scan/cancel"): self.cancel_scan,
             ("GET", "/api/summary"): self.summary,
             ("GET", "/api/tree"): self.tree,
+            ("GET", "/api/files"): self.files,
             ("POST", "/api/delete"): self.delete,
             ("GET", "/api/trash"): self.trash_list,
             ("POST", "/api/trash/restore"): self.trash_restore,
@@ -273,6 +274,49 @@ class App:
         return {"node": me, "crumbs": crumbs[::-1], "children": children, "more_dirs": more_dirs,
                 "files": files, "other_files": {"size": rest, "count": max(0, node["direct_count"] - len(files))}}
 
+
+    SORTS = {"size": "f.disk DESC", "mtime": "f.mtime ASC", "newest": "f.mtime DESC", "name": "f.name COLLATE NOCASE"}
+
+    def files(self, q, body):
+        """Personal files, by category, with filters and paging."""
+        self.need_scan()
+        where, args = ["f.owner = 'user'"], []
+        category = q.get("category", "")
+        if category:
+            where.append("f.category = ?")
+            args.append(category)
+        exts = [e.strip().lower().lstrip(".") for e in q.get("ext", "").split(",") if e.strip()]
+        if exts:
+            where.append(f"f.ext IN ({','.join('?' * len(exts))})")
+            args += exts
+        if q.get("q"):
+            where.append("instr(lower(d.path || '/' || f.name), ?) > 0")
+            args.append(q["q"].lower())
+        if q.get("min_size"):
+            where.append("f.disk >= ?")
+            args.append(int(q["min_size"]))
+        if q.get("older_than_days"):
+            where.append("f.mtime < ?")
+            args.append(time.time() - 86400 * int(q["older_than_days"]))
+        sql_where = " AND ".join(where)
+        order = self.SORTS.get(q.get("sort", "size"), "f.disk DESC")
+        limit = min(int(q.get("limit", 200)), 1000)
+        offset = int(q.get("offset", 0))
+        rows = self.store.query(
+            f"SELECT d.path || '/' || f.name AS path, f.name, f.disk AS size, f.mtime, f.ext, f.category "
+            f"FROM files f JOIN dirs d ON d.id = f.dir_id WHERE {sql_where} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*args, limit, offset))
+        agg = self.store.one(f"SELECT COUNT(*) n, COALESCE(SUM(f.disk),0) b FROM files f JOIN dirs d ON d.id = f.dir_id "
+                             f"WHERE {sql_where}", args)
+        exts_where = "f.owner = 'user'" + (" AND f.category = ?" if category else "")
+        ext_rows = self.store.query(
+            f"SELECT f.ext, COUNT(*) n, SUM(f.disk) b FROM files f WHERE {exts_where} GROUP BY f.ext ORDER BY b DESC LIMIT 40",
+            (category,) if category else ())
+        cats = [{"key": r["category"], "label": CATEGORY_LABELS.get(r["category"], r["category"]),
+                 "bytes": r["bytes"], "count": r["count"]}
+                for r in self.store.query("SELECT * FROM type_totals WHERE count > 0 ORDER BY bytes DESC")]
+        return {"rows": rows, "count": agg["n"], "bytes": agg["b"], "offset": offset, "limit": limit,
+                "exts": ext_rows, "categories": cats}
 
     # -- deleting ------------------------------------------------------------
     BIG_DELETE = 10 * 1024 ** 3

@@ -122,7 +122,7 @@ td.actions { white-space: nowrap; text-align: right; }
 .badge { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 10px; background: var(--surface-2); color: var(--text-secondary); white-space: nowrap; }
 .badge.warn { background: var(--warning-bg); color: var(--warning-text); }
 .empty { padding: 30px; text-align: center; color: var(--text-secondary); }
-.more { text-align: center; padding: 10px; }
+.more { text-align: center; padding: 10px; justify-content: center; }
 
 /* selection bar */
 .selbar { position: fixed; left: 230px; right: 0; bottom: 0; background: var(--surface-1); border-top: 1px solid var(--border);
