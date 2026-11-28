@@ -23,6 +23,11 @@ from .classify import CATEGORY_LABELS, KINDS
 from .cli import ScanLock, load_settings, run_scan, save_settings
 from .scanner import Progress
 from . import models, service, trash
+from .ai import advisor as ai_advisor
+from .ai import config as ai_config
+from .ai.budget import Budget
+from .ai.gemini import GeminiError
+from .ai.tools import warn_for as _warn_for
 from .duplicates import DuplicateFinder
 from .store import Store, scan_db_path
 
@@ -102,6 +107,42 @@ class ScanManager:
         return True
 
 
+class AiManager:
+    """Runs AI reviews in a background thread (one at a time)."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self.thread: threading.Thread | None = None
+        self.error = ""
+        self.last_id = ""
+        self.focus = ""
+
+    @property
+    def running(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, focus: str | None) -> None:
+        if self.running:
+            raise ApiError(409, "An AI review is already running.")
+        if not ai_config.api_key():
+            raise ApiError(400, "No Gemini API key. Add GEMINI_API_KEY=... to the .env file.")
+        self.error = ""
+        self.focus = focus or ""
+
+        def work():
+            try:
+                report = ai_advisor.Advisor(self.store).review(kind="manual", focus=focus)
+                self.last_id = report["id"]
+            except (ai_advisor.AdvisorError, GeminiError) as exc:
+                self.error = str(exc)
+            except Exception as exc:  # surfaced to the UI
+                self.error = f"{type(exc).__name__}: {exc}"
+                traceback.print_exc()
+
+        self.thread = threading.Thread(target=work, name="ai-review", daemon=True)
+        self.thread.start()
+
+
 class App:
     """Holds shared state and implements the API endpoints."""
 
@@ -111,6 +152,7 @@ class App:
         self.scans = ScanManager(self.store)
         self.dups: DuplicateFinder | None = None
         self.auto = None  # AutoScanner, attached by the desktop app
+        self.ai = AiManager(self.store)
         self.routes = {
             ("GET", "/api/status"): self.status,
             ("POST", "/api/scan"): self.start_scan,
@@ -137,6 +179,12 @@ class App:
             ("POST", "/api/trash/empty"): self.trash_empty,
             ("GET", "/api/history"): self.history,
             ("POST", "/api/open"): self.open_path,
+            ("GET", "/api/ai/status"): self.ai_status,
+            ("GET", "/api/ai/report"): self.ai_report,
+            ("GET", "/api/ai/reports"): self.ai_reports,
+            ("POST", "/api/ai/review"): self.ai_review,
+            ("POST", "/api/ai/keep"): self.ai_keep,
+            ("POST", "/api/ai/settings"): self.ai_settings,
         }
 
     # -- helpers ---------------------------------------------------------
@@ -169,16 +217,7 @@ class App:
                 out.append(item)
         return out
 
-    @staticmethod
-    def warn_for(owner: str, is_unit_root: bool) -> str:
-        """Short warning shown before deleting something that may break software."""
-        if owner == "system":
-            return "System software"
-        if owner == "toolchain":
-            return "Part of a compiler/interpreter"
-        if owner in ("venv", "conda_env", "pylib", "node_modules", "lang_lib") and not is_unit_root:
-            return "Inside an environment/library: deleting part of it can break it"
-        return ""
+    warn_for = staticmethod(_warn_for)
 
     # -- endpoints -------------------------------------------------------
     def status(self, q, body):
@@ -611,6 +650,49 @@ class App:
             target = path if os.path.isdir(path) else os.path.dirname(path)
             subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return {"ok": True}
+
+    # -- AI Advisor -------------------------------------------------------------
+    def ai_status(self, q, body):
+        settings = ai_config.ai_settings()
+        latest = ai_advisor.load_report()
+        return {
+            "settings": settings,
+            "key_found": bool(ai_config.api_key()),
+            "key_source": ai_config.key_source(),
+            "budget": Budget(settings["daily_cap"]).status(),
+            "running": self.ai.running, "focus": self.ai.focus, "error": self.ai.error, "last_id": self.ai.last_id,
+            "latest": latest,
+            "keep": ai_advisor.keep_list(),
+        }
+
+    def ai_report(self, q, body):
+        report = ai_advisor.load_report(q.get("id") or None)
+        if report is None:
+            raise ApiError(404, "Report not found.")
+        return report
+
+    def ai_reports(self, q, body):
+        return {"items": ai_advisor.list_reports()}
+
+    def ai_review(self, q, body):
+        self.need_scan()
+        folder = body.get("folder") or None
+        if folder and self.store.dir_by_path(os.path.abspath(folder)) is None:
+            raise ApiError(404, "That folder is not in the saved scan.")
+        self.ai.start(folder)
+        return {"ok": True}
+
+    def ai_keep(self, q, body):
+        path = body.get("path", "")
+        if not path or not os.path.isabs(path):
+            raise ApiError(400, "Bad path")
+        return {"keep": ai_advisor.set_keep(os.path.normpath(path), bool(body.get("keep", True)))}
+
+    def ai_settings(self, q, body):
+        try:
+            return {"settings": ai_config.save_ai_settings(body)}
+        except (ValueError, TypeError) as exc:
+            raise ApiError(400, str(exc)) from exc
 
 
 def make_handler(app: App):

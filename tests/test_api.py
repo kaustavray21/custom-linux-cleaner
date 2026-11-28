@@ -109,6 +109,39 @@ class ApiTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_ai_endpoints(self):
+        from tests.ai_fake import FakeGemini
+        fake = FakeGemini()
+        env = mock.patch.dict(os.environ, {"DISK_CLEANER_GEMINI_URL": fake.url, "GEMINI_API_KEY": "k",
+                                           "DISK_CLEANER_ENV_FILE": os.path.join(self.tmp.name, ".env")})
+        env.start()
+        try:
+            st = self.app.ai_status({}, {})
+            self.assertTrue(st["key_found"])
+            self.assertNotIn("k", [str(v) for v in st.values()])  # key itself is never returned
+            self.assertIsNone(st["latest"])
+            fake.answer({"summary": "All good.", "highlights": [], "suggestions": [], "inspect": []})
+            self.app.ai_review({}, {})
+            self.app.ai.thread.join(10)
+            st = self.app.ai_status({}, {})
+            self.assertEqual(st["error"], "")
+            self.assertEqual(st["latest"]["summary"], "All good.")
+            self.assertEqual(st["budget"]["used"], 1)
+            self.assertEqual(self.app.ai_report({"id": st["last_id"]}, {})["summary"], "All good.")
+            with self.assertRaises(ApiError):
+                self.app.ai_report({"id": "../../etc/passwd"}, {})
+            with self.assertRaises(ApiError):
+                self.app.ai_review({}, {"folder": "/not/scanned"})
+            keep = self.app.ai_keep({}, {"path": os.path.join(self.home, "Videos"), "keep": True})["keep"]
+            self.assertEqual(keep, [os.path.join(self.home, "Videos")])
+            s = self.app.ai_settings({}, {"daily_cap": 5, "auto_review": False})["settings"]
+            self.assertEqual((s["daily_cap"], s["auto_review"]), (5, False))
+            with self.assertRaises(ApiError):
+                self.app.ai_settings({}, {"model": "a/b"})
+        finally:
+            env.stop()
+            fake.close()
+
 
 if __name__ == "__main__":
     unittest.main()
