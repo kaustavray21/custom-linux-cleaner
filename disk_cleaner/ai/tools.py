@@ -79,7 +79,9 @@ class Collector:
     def age_days(self, ts) -> int | None:
         return int((self.now - ts) // DAY) if ts else None
 
-    def add(self, path: str, size: int, mtime, kind: str, source: str, *signals: str) -> None:
+    def add(self, path: str, size: int, mtime, kind: str, source: str, *signals: str, proof: bool = False) -> None:
+        """Add a candidate. ``proof`` = hard evidence it is redundant (kept duplicate, already extracted);
+        personal files can only be suggested for Trash with proof."""
         if under(path, self.exclude) or under(path, self.keep):
             return
         try:
@@ -89,8 +91,9 @@ class Collector:
         item = self.items.get(path)
         if item is None:
             self.items[path] = {"path": path, "size": int(size or 0), "mtime": mtime, "kind": kind,
-                                "sources": [source], "signals": [s for s in signals if s]}
+                                "sources": [source], "signals": [s for s in signals if s], "proof": proof}
         else:
+            item["proof"] = item["proof"] or proof
             item["sources"].append(source)
             item["signals"] += [s for s in signals if s and s not in item["signals"]]
 
@@ -114,10 +117,11 @@ class Collector:
             signals = ["installer/archive in Downloads"]
             lower = r["name"].lower()
             stem = next((r["name"][:-len(s)] for s in ARCHIVE_SUFFIXES if lower.endswith(s)), "")
-            if stem and os.path.isdir(os.path.join(r["dir"], stem)):
+            extracted = bool(stem) and os.path.isdir(os.path.join(r["dir"], stem))
+            if extracted:
                 signals.append(f"already extracted next to it: {stem}/")
             self.add(r["path"], r["disk"], r["mtime"], CATEGORY_LABELS.get(r["category"], r["category"]),
-                     "downloads", *signals)
+                     "downloads", *signals, proof=extracted)
 
     def duplicates(self, min_size: int = 10 * MB, limit: int = 20) -> None:
         if not os.path.exists(hashes_db_path()):
@@ -127,11 +131,15 @@ class Collector:
         except Exception:
             return
         for g in res["groups"]:
-            members = sorted(g["members"], key=lambda m: (m["mtime"] or 0, len(m["path"])))
+            # Only your own files: a copy inside an app/extension/library is part of that software.
+            members = [m for m in g["members"] if (scanned_info(self.store, m["path"]) or {}).get("owner") == "user"]
+            if len(members) < 2:
+                continue
+            members.sort(key=lambda m: (m["mtime"] or 0, len(m["path"])))
             original = members[0]["path"]
             for m in members[1:]:
                 self.add(m["path"], g["size"], m["mtime"], "Duplicate file", "duplicates",
-                         f"byte-identical copy of {self.short(original)} (that one is kept)")
+                         f"byte-identical copy of {self.short(original)} (that one is kept)", proof=True)
 
     def stale_envs(self, stale_days: int = 90, limit: int = 30) -> None:
         rows = self.store.query(

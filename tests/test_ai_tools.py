@@ -63,6 +63,8 @@ class ToolsTests(unittest.TestCase):
         self.assertTrue(any("not modified for" in s for s in movie["signals"]))
         tarball = items[f"{self.home}/Downloads/tool.tar.gz"]
         self.assertTrue(any("already extracted" in s for s in tarball["signals"]))
+        self.assertTrue(tarball["proof"])
+        self.assertFalse(movie["proof"])
         venv = items[f"{self.home}/old/.venv"]
         self.assertTrue(any("broken" in s for s in venv["signals"]))
         self.assertIn(f"{self.home}/.cache/pip", items)

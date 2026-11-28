@@ -103,6 +103,17 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual(r["suggestions"][0]["action"], "review")
         self.assertEqual(r["suggestions"][0]["risk"], "caution")
 
+    def test_personal_files_need_proof_for_trash(self):
+        # A folder review makes personal files candidates; the first run just reveals the ids.
+        self.fake.answer({"summary": "s", "highlights": [], "suggestions": [], "inspect": []})
+        self.advisor().review(focus=f"{self.home}/Downloads")
+        b = self.brief(0)
+        cid = next(c["id"] for c in b["candidates"] if c["path"] == "~/Downloads/backup.tar.gz")
+        self.fake.answer({"summary": "s", "highlights": [], "inspect": [], "suggestions": [
+            {"id": cid, "action": "trash", "reason": "old", "confidence": "high", "risk": "safe"}]})
+        r = self.advisor().review(focus=f"{self.home}/Downloads")
+        self.assertEqual(r["suggestions"][0]["action"], "review")
+
     def test_folder_review_and_disabled(self):
         self.fake.answer({"summary": "proj", "highlights": [], "suggestions": [], "inspect": []})
         r = advisor.Advisor(self.store, home=self.home, client=self.client).review(focus=f"{self.home}/proj")

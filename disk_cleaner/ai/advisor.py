@@ -289,6 +289,8 @@ class Advisor:
             action, risk = s["action"], s.get("risk", "caution")
             if c.get("in_use") or c.get("git_dirty"):
                 action, risk = "review", "caution"
+            elif action == "trash" and c.get("owner") == "user" and not c.get("proof"):
+                action = "review"  # personal files need hard evidence (kept duplicate, already extracted)
             if c.get("warn"):
                 risk = "caution"
             suggestions.append({
