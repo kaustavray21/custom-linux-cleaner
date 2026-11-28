@@ -50,7 +50,7 @@ _EXT = {
     "pdfs": "pdf",
     "documents": "doc docx odt rtf txt md rst tex ppt pptx odp key xls ods pages numbers epub mobi djvu",
     "datasets": "csv tsv parquet feather arrow h5 hdf5 hdf nc npy npz jsonl ndjson pkl pickle "
-                "tfrecord sqlite sqlite3 db xlsx avro orc mat sav dta rds rdata",
+                "tfrecord sqlite sqlite3 db xlsx avro orc mat sav dta rds rdata rda faiss lance",
     "models": "safetensors gguf ggml ckpt pt pth onnx tflite pb keras mlmodel engine",
     "code": "py ipynb js mjs cjs ts tsx jsx c h cc cpp hpp cxx rs go java kt kts scala rb php "
             "sh bash zsh pl lua r jl swift m mm cs fs vb sql html htm css scss vue svelte dart",
@@ -69,6 +69,9 @@ def file_extension(name: str) -> str:
     lower = name.lower()
     if lower.startswith("."):
         lower = lower[1:]
+        if "." not in lower:
+            # ".RData" style: the whole name is a known extension.
+            return lower if lower in EXT_TO_CATEGORY else ""
     if "." not in lower:
         return ""
     stem, ext = lower.rsplit(".", 1)

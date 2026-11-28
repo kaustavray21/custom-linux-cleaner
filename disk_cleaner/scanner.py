@@ -235,7 +235,8 @@ class Scanner:
                     res.units.append(UnitRec(nid, r.record.kind, r.record.label, r.record.detail, owner_unit[nid]))
 
                 markers = frozenset(names & _PROJECT_MARKERS)
-                owner = node.owner
+                # Files sitting directly in "/" (swap.img...) belong to the system.
+                owner = "system" if path == "/" else node.owner
                 n_files = 0
                 for entry in entries:
                     try:

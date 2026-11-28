@@ -16,6 +16,7 @@ class FileTypeTests(unittest.TestCase):
         self.assertEqual(file_extension(".hidden.tar.xz"), "tar.xz")
         self.assertEqual(file_extension("Makefile"), "")
         self.assertEqual(file_extension("tar.gz"), "gz")
+        self.assertEqual(file_extension(".RData"), "rdata")
 
     def test_categories(self):
         cases = {
@@ -24,7 +25,7 @@ class FileTypeTests(unittest.TestCase):
             "ubuntu.iso": "disk_images", "pkg.deb": "disk_images",
             "paper.pdf": "pdfs", "talk.pptx": "documents", "train.csv": "datasets",
             "table.parquet": "datasets", "model.safetensors": "models", "llama.gguf": "models",
-            "main.py": "code", "notes.ipynb": "code", "weird.xyz": "other", "README": "other",
+            "main.py": "code", "notes.ipynb": "code", "weird.xyz": "other", "index.faiss": "datasets", ".RData": "datasets", "README": "other",
         }
         for name, cat in cases.items():
             with self.subTest(name=name):
