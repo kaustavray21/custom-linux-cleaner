@@ -16,11 +16,12 @@ import time
 import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from .classify import CATEGORY_LABELS, KINDS
 from .cli import ScanLock, load_settings, run_scan
 from .scanner import Progress
+from . import trash
 from .store import Store, scan_db_path
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -112,6 +113,13 @@ class App:
             ("POST", "/api/scan/cancel"): self.cancel_scan,
             ("GET", "/api/summary"): self.summary,
             ("GET", "/api/tree"): self.tree,
+            ("POST", "/api/delete"): self.delete,
+            ("GET", "/api/trash"): self.trash_list,
+            ("POST", "/api/trash/restore"): self.trash_restore,
+            ("POST", "/api/trash/delete"): self.trash_delete,
+            ("POST", "/api/trash/empty"): self.trash_empty,
+            ("GET", "/api/history"): self.history,
+            ("POST", "/api/open"): self.open_path,
         }
 
     # -- helpers ---------------------------------------------------------
@@ -264,6 +272,116 @@ class App:
         me = describe(node)
         return {"node": me, "crumbs": crumbs[::-1], "children": children, "more_dirs": more_dirs,
                 "files": files, "other_files": {"size": rest, "count": max(0, node["direct_count"] - len(files))}}
+
+
+    # -- deleting ------------------------------------------------------------
+    BIG_DELETE = 10 * 1024 ** 3
+
+    def _scanned_info(self, path: str) -> dict | None:
+        """Owner/size info for a path from the saved scan (None if never scanned)."""
+        s = self.store
+        d = s.dir_by_path(path)
+        if d is not None:
+            u = s.one("SELECT * FROM units WHERE dir_id=?", (d["id"],))
+            root = bool(u and u["owner_dir"] == u["dir_id"])
+            return {"size": d["size"], "owner": d["owner"], "warn": self.warn_for(d["owner"], root)}
+        parent = s.dir_by_path(os.path.dirname(path))
+        if parent is None:
+            return None
+        f = s.one("SELECT disk FROM files WHERE dir_id=? AND name=?", (parent["id"], os.path.basename(path)))
+        size = f["disk"] if f else trash.disk_usage(path)
+        return {"size": size, "owner": parent["owner"], "warn": self.warn_for(parent["owner"], False)}
+
+    def delete(self, q, body):
+        self.need_scan()
+        paths = body.get("paths") or []
+        mode = body.get("mode", "trash")
+        if mode not in ("trash", "permanent") or not isinstance(paths, list) or not paths:
+            raise ApiError(400, "Bad request")
+        infos = {p: self._scanned_info(os.path.abspath(p)) for p in paths}
+        total = sum(i["size"] for i in infos.values() if i)
+        risky = total > self.BIG_DELETE or any(i and i["warn"] for i in infos.values())
+        if risky and body.get("confirm") != "DELETE":
+            raise ApiError(428, "Type DELETE to confirm this deletion.")
+        results, freed = [], 0
+        for p in paths:
+            info = infos[p]
+            entry = {"path": p, "ok": False}
+            try:
+                if info is None:
+                    raise trash.DeleteError("Not part of the saved scan; rescan first.")
+                if mode == "trash":
+                    trash.move_to_trash(p)
+                else:
+                    trash.delete_permanently(p)
+                self.store.forget_path(trash.real_target(p))
+                freed += info["size"]
+                entry["ok"] = True
+                trash.log_action(mode, path=p, size=info["size"])
+            except trash.DeleteError as exc:
+                entry["error"] = str(exc)
+            except OSError as exc:
+                entry["error"] = exc.strerror or str(exc)
+            results.append(entry)
+        return {"results": results, "freed": freed}
+
+    def trash_list(self, q, body):
+        items = [i.__dict__ for i in trash.list_trash()]
+        return {"items": items, "total": sum(i["size"] for i in items), "dirs": trash.all_trash_dirs()}
+
+    def trash_restore(self, q, body):
+        results = []
+        for item_id in body.get("ids", []):
+            try:
+                dest = trash.restore(item_id, overwrite_name=bool(body.get("rename")))
+                trash.log_action("restore", path=dest)
+                results.append({"id": item_id, "ok": True, "path": dest})
+            except (trash.DeleteError, OSError) as exc:
+                results.append({"id": item_id, "ok": False, "error": str(exc)})
+        return {"results": results}
+
+    def trash_delete(self, q, body):
+        freed, results = 0, []
+        for item_id in body.get("ids", []):
+            try:
+                size = trash.delete_from_trash(item_id)
+                freed += size
+                trash.log_action("delete_from_trash", item=item_id, size=size)
+                results.append({"id": item_id, "ok": True})
+            except (trash.DeleteError, OSError) as exc:
+                results.append({"id": item_id, "ok": False, "error": str(exc)})
+        return {"results": results, "freed": freed}
+
+    def trash_empty(self, q, body):
+        freed, errors = trash.empty_trash()
+        trash.log_action("empty_trash", size=freed, errors=len(errors))
+        if self.store.has_scan:
+            for t in trash.all_trash_dirs():
+                for sub in ("files", "info"):
+                    d = self.store.dir_by_path(os.path.join(t, sub))
+                    if d:
+                        for child in self.store.query("SELECT path FROM dirs WHERE parent=?", (d["id"],)):
+                            self.store.forget_path(child["path"])
+        return {"freed": freed, "errors": errors[:20]}
+
+    def history(self, q, body):
+        return {"items": trash.read_log()}
+
+    def open_path(self, q, body):
+        import subprocess
+        path = body.get("path", "")
+        if not path or not os.path.lexists(path):
+            raise ApiError(404, "It no longer exists.")
+        uri = "file://" + quote(path)
+        try:
+            subprocess.Popen(["dbus-send", "--session", "--dest=org.freedesktop.FileManager1", "--type=method_call",
+                              "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",
+                              f"array:string:{uri}", "string:"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            target = path if os.path.isdir(path) else os.path.dirname(path)
+            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"ok": True}
 
 
 def make_handler(app: App):

@@ -127,6 +127,7 @@ td.actions { white-space: nowrap; text-align: right; }
 /* selection bar */
 .selbar { position: fixed; left: 230px; right: 0; bottom: 0; background: var(--surface-1); border-top: 1px solid var(--border);
   padding: 12px 28px; display: flex; gap: 12px; align-items: center; box-shadow: 0 -4px 16px rgba(0,0,0,.08); z-index: 5; }
+.selbar[hidden] { display: none; }
 .selbar .grow { flex: 1; }
 
 /* tooltip, modal, toast */

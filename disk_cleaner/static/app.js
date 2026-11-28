@@ -269,6 +269,8 @@ function confirmDelete(items, mode) {
 const SCREENS = [
   ["overview", "Overview"],
   ["explorer", "Explorer"],
+  ["trash", "Trash"],
+  ["history", "History"],
 ];
 const state = { screen: "overview", params: {}, status: null, summary: null };
 
@@ -453,8 +455,101 @@ async function renderExplorer(params) {
         `${node.owner_label.toLowerCase()} or too small to list.`) : null));
 }
 
-const OWNER_SCREEN = {};
-const RENDERERS = { overview: renderOverview, explorer: renderExplorer };
+// ---------------------------------------------------------------- Trash
+async function renderTrash() {
+  const t = await api("/api/trash");
+  const chosen = new Set();
+  const status = el("strong", {}, "");
+  const restoreBtn = el("button", { class: "btn primary", disabled: true }, "Restore");
+  const delBtn = el("button", { class: "btn danger", disabled: true }, "Delete permanently");
+  const update = () => {
+    const size = t.items.filter((i) => chosen.has(i.id)).reduce((a, i) => a + i.size, 0);
+    status.textContent = chosen.size ? `${chosen.size} selected · ${fmtBytes(size)}` : "";
+    restoreBtn.disabled = delBtn.disabled = !chosen.size;
+  };
+  const report = (res, verb) => {
+    const failed = res.results.filter((r) => !r.ok);
+    toast(failed.length ? `${failed.length} could not be ${verb}: ${failed[0].error}` : `${res.results.length} item(s) ${verb}`, 6000);
+    render();
+  };
+  restoreBtn.onclick = async () => {
+    try {
+      let res = await api("/api/trash/restore", { ids: [...chosen] });
+      const conflicts = res.results.filter((r) => !r.ok && r.error.startsWith("Something already exists"));
+      if (conflicts.length && confirm(`${conflicts.length} item(s) can't go back because something new is at the original place. Restore them with "(restored)" added to the name?`)) {
+        const again = await api("/api/trash/restore", { ids: conflicts.map((c) => c.id), rename: true });
+        res = { results: [...res.results.filter((r) => r.ok), ...again.results] };
+      }
+      report(res, "restored");
+    } catch (e) { toast(e.message); }
+  };
+  delBtn.onclick = () => {
+    const close = modal(el("h2", {}, "Delete permanently?"),
+      el("div", { class: "notice" }, `${chosen.size} item(s) will be removed for good. This cannot be undone.`),
+      el("div", { class: "buttons" }, el("button", { class: "btn", onclick: () => close() }, "Cancel"),
+        el("button", { class: "btn danger", onclick: async () => {
+          close();
+          try { report(await api("/api/trash/delete", { ids: [...chosen] }), "deleted"); } catch (e) { toast(e.message); }
+        } }, "Delete permanently")));
+  };
+  const emptyBtn = el("button", { class: "btn danger", disabled: !t.items.length, onclick: () => {
+    const close = modal(el("h2", {}, "Empty Trash?"),
+      el("div", { class: "notice" }, `All ${fmtNum(t.items.length)} items (${fmtBytes(t.total)}) will be deleted for good. This cannot be undone.`),
+      el("div", { class: "buttons" }, el("button", { class: "btn", onclick: () => close() }, "Cancel"),
+        el("button", { class: "btn danger", onclick: async (e) => {
+          e.target.disabled = true;
+          try {
+            const r = await api("/api/trash/empty", {});
+            close();
+            toast(`Trash emptied · ${fmtBytes(r.freed)} freed${r.errors.length ? ` · ${r.errors.length} errors` : ""}`, 6000);
+            render();
+          } catch (err) { close(); toast(err.message); }
+        } }, "Empty Trash")));
+  } }, "Empty Trash");
+
+  const max = Math.max(1, ...t.items.map((i) => i.size));
+  const rows = el("tbody", {}, t.items.map((i) => el("tr", {},
+    el("td", { class: "check" }, el("input", { type: "checkbox", "aria-label": "Select",
+      onchange: (e) => { e.target.checked ? chosen.add(i.id) : chosen.delete(i.id); update(); } })),
+    el("td", { class: "name", title: i.name }, i.name, i.is_dir ? "/" : ""),
+    el("td", { class: "path" }, pathCell(i.original)),
+    el("td", {}, i.source === "Trash" ? el("span", { class: "muted" }, "Trash") : el("span", { class: "badge" }, i.source)),
+    el("td", {}, i.deleted ? i.deleted.replace("T", " ") : "–"),
+    el("td", { class: "num" }, sizeCell(i.size, max)))));
+  const selectAll = el("input", { type: "checkbox", "aria-label": "Select all", onchange: (e) => {
+    rows.querySelectorAll("input").forEach((c) => (c.checked = e.target.checked));
+    t.items.forEach((i) => (e.target.checked ? chosen.add(i.id) : chosen.delete(i.id)));
+    update();
+  } });
+  return el("div", {},
+    el("h1", {}, "Trash"),
+    el("p", { class: "sub" }, `${fmtNum(t.items.length)} items · ${fmtBytes(t.total)}. `,
+      "Items in the Trash still use disk space until you empty it."),
+    el("div", { class: "toolbar" }, restoreBtn, delBtn, status, el("span", { style: { flex: 1 } }), emptyBtn),
+    el("div", { class: "card" }, t.items.length
+      ? el("table", {}, el("thead", {}, el("tr", {}, el("th", { class: "check" }, selectAll),
+          el("th", { style: { width: "22%" } }, "Name"), el("th", {}, "Original location"),
+          el("th", { style: { width: "190px" } }, "Where"),
+          el("th", { style: { width: "170px" } }, "Deleted"), el("th", { class: "num", style: { width: "110px" } }, "Size"))), rows)
+      : el("div", { class: "empty" }, "The Trash is empty.")));
+}
+
+// ---------------------------------------------------------------- History
+async function renderHistory() {
+  const h = await api("/api/history");
+  const labels = { trash: "Moved to Trash", permanent: "Deleted permanently", restore: "Restored",
+    delete_from_trash: "Deleted from Trash", empty_trash: "Emptied Trash" };
+  return el("div", {}, el("h1", {}, "History"), el("p", { class: "sub" }, "Everything this app has deleted or restored."),
+    el("div", { class: "card" }, table([
+      { label: "When", width: "170px", render: (r) => new Date(r.time * 1000).toLocaleString() },
+      { label: "Action", width: "180px", render: (r) => labels[r.action] || r.action },
+      { label: "What", cls: "path", render: (r) => pathCell(r.path || r.item || "") },
+      { label: "Size", cls: "num", width: "100px", render: (r) => (r.size ? fmtBytes(r.size) : "") },
+    ], h.items, { empty: "Nothing yet." })));
+}
+
+const OWNER_SCREEN = { trash: "trash" };
+const RENDERERS = { overview: renderOverview, explorer: renderExplorer, trash: renderTrash, history: renderHistory };
 
 // ---------------------------------------------------------------- start
 renderNav();
