@@ -111,6 +111,7 @@ class App:
             ("POST", "/api/scan"): self.start_scan,
             ("POST", "/api/scan/cancel"): self.cancel_scan,
             ("GET", "/api/summary"): self.summary,
+            ("GET", "/api/tree"): self.tree,
         }
 
     # -- helpers ---------------------------------------------------------
@@ -142,6 +143,17 @@ class App:
             if inner < share * item["size"]:
                 out.append(item)
         return out
+
+    @staticmethod
+    def warn_for(owner: str, is_unit_root: bool) -> str:
+        """Short warning shown before deleting something that may break software."""
+        if owner == "system":
+            return "System software"
+        if owner == "toolchain":
+            return "Part of a compiler/interpreter"
+        if owner in ("venv", "conda_env", "pylib", "node_modules", "lang_lib") and not is_unit_root:
+            return "Inside an environment/library: deleting part of it can break it"
+        return ""
 
     # -- endpoints -------------------------------------------------------
     def status(self, q, body):
@@ -206,6 +218,52 @@ class App:
             "by_type": by_type, "by_owner": by_owner,
             "top_items": top_items, "top_files": top_files, "quick": quick,
         }
+
+    def tree(self, q, body):
+        self.need_scan()
+        s = self.store
+        path = q.get("path") or ""
+        node = s.dir_by_path(path) if path else s.one("SELECT * FROM dirs WHERE parent=-1 ORDER BY id LIMIT 1")
+        if node is None:
+            raise ApiError(404, f"Folder not in the saved scan: {path}")
+        units = {u["dir_id"]: u for u in s.query(
+            "SELECT u.* FROM units u JOIN dirs d ON d.id=u.dir_id WHERE d.parent=? OR d.id=?", (node["id"], node["id"]))}
+
+        def describe(d):
+            u = units.get(d["id"])
+            unit_root = bool(u and u["owner_dir"] == u["dir_id"])
+            return {
+                "path": d["path"], "name": os.path.basename(d["path"]) or "/", "size": d["size"], "count": d["count"],
+                "newest": d["newest"], "owner": d["owner"], "owner_label": KINDS.get(d["owner"], d["owner"]),
+                "unit": ({"kind": u["kind"], "label": u["label"], "detail": u["detail"],
+                          "kind_label": KINDS.get(u["kind"], u["kind"])} if u else None),
+                "unreadable": bool(d["unreadable"]), "warn": self.warn_for(d["owner"], unit_root),
+            }
+
+        children = [describe(d) for d in s.query("SELECT * FROM dirs WHERE parent=? ORDER BY size DESC", (node["id"],))]
+        more_dirs = 0
+        if len(children) > 300:
+            more_dirs = len(children) - 300
+            children = children[:300]
+        files = s.query("SELECT name, size, disk, mtime, category, owner FROM files WHERE dir_id=? ORDER BY disk DESC LIMIT 300",
+                        (node["id"],))
+        listed = sum(f["disk"] for f in files)
+        for f in files:
+            f["path"] = os.path.join(node["path"], f["name"])
+            f["category_label"] = CATEGORY_LABELS.get(f["category"], f["category"])
+            f["warn"] = self.warn_for(f["owner"], False)
+        rest = max(0, node["direct_size"] - listed)
+        crumbs = []
+        p = node["path"]
+        while True:
+            crumbs.append({"path": p, "name": os.path.basename(p) or "/"})
+            parent = os.path.dirname(p)
+            if parent == p or s.dir_by_path(parent) is None:
+                break
+            p = parent
+        me = describe(node)
+        return {"node": me, "crumbs": crumbs[::-1], "children": children, "more_dirs": more_dirs,
+                "files": files, "other_files": {"size": rest, "count": max(0, node["direct_count"] - len(files))}}
 
 
 def make_handler(app: App):

@@ -96,7 +96,7 @@ h2 { font-size: 15px; margin: 0 0 12px; }
 .donut.dim path:not(.hot) { opacity: .35; }
 .donut .center-value { font-size: 18px; font-weight: 600; fill: var(--text-primary); }
 .donut .center-label { font-size: 10px; fill: var(--text-secondary); }
-.legend { display: grid; gap: 2px; min-width: 0; }
+.legend { display: grid; gap: 2px; min-width: 0; max-width: 560px; }
 .legend button { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto 40px; gap: 8px; font-size: 13px; align-items: center; background: none; border: 0;
   padding: 4px 6px; border-radius: 6px; cursor: pointer; text-align: left; min-width: 0; }
 .legend button:hover, .legend button.hot { background: var(--surface-2); }
