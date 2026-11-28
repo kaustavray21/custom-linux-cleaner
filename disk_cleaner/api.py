@@ -23,6 +23,7 @@ from .classify import CATEGORY_LABELS, KINDS
 from .cli import ScanLock, load_settings, run_scan
 from .scanner import Progress
 from . import models, trash
+from .duplicates import DuplicateFinder
 from .store import Store, scan_db_path
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -108,6 +109,7 @@ class App:
         self.token = secrets.token_urlsafe(24)
         self.store = Store(db_path or scan_db_path())
         self.scans = ScanManager(self.store)
+        self.dups: DuplicateFinder | None = None
         self.routes = {
             ("GET", "/api/status"): self.status,
             ("POST", "/api/scan"): self.start_scan,
@@ -121,6 +123,9 @@ class App:
             ("GET", "/api/caches"): self.caches,
             ("GET", "/api/models"): self.models,
             ("POST", "/api/models/ollama/delete"): self.ollama_delete,
+            ("GET", "/api/duplicates"): self.duplicates,
+            ("POST", "/api/duplicates/start"): self.duplicates_start,
+            ("POST", "/api/duplicates/cancel"): self.duplicates_cancel,
             ("POST", "/api/delete"): self.delete,
             ("GET", "/api/trash"): self.trash_list,
             ("POST", "/api/trash/restore"): self.trash_restore,
@@ -428,6 +433,35 @@ class App:
             raise ApiError(400, str(exc)) from exc
         trash.log_action("ollama_rm", path=f"ollama:{name}", how=how)
         return {"ok": True, "how": how}
+
+    def _finder(self, min_size: int | None = None) -> DuplicateFinder:
+        if min_size is None:
+            min_size = load_settings().get("dup_min_size", 1024)
+        if self.dups is None or (not self.dups.running and self.dups.min_size != min_size):
+            self.dups = DuplicateFinder(self.store, min_size=min_size)
+        return self.dups
+
+    def duplicates(self, q, body):
+        self.need_scan()
+        f = self._finder()
+        res = f.results(offset=int(q.get("offset", 0)), limit=int(q.get("limit", 100)),
+                        min_size=int(q.get("min_size") or 0))
+        res["running"] = f.running
+        res["progress"] = f.progress.snapshot()
+        return res
+
+    def duplicates_start(self, q, body):
+        self.need_scan()
+        f = self._finder(int(body["min_size"]) if body.get("min_size") else None)
+        if f.running:
+            raise ApiError(409, "Already searching for duplicates.")
+        f.start()
+        return {"ok": True}
+
+    def duplicates_cancel(self, q, body):
+        if self.dups:
+            self.dups.cancel.set()
+        return {"ok": True}
 
     # -- deleting ------------------------------------------------------------
     BIG_DELETE = 10 * 1024 ** 3

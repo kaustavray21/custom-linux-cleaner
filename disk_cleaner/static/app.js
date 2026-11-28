@@ -270,6 +270,7 @@ const SCREENS = [
   ["overview", "Overview"],
   ["explorer", "Explorer"],
   ["files", "Your Files"],
+  ["dups", "Duplicates"],
   ["envs", "Environments"],
   ["libs", "Libraries"],
   ["toolchains", "Compilers & Interpreters"],
@@ -526,6 +527,73 @@ async function renderFiles(params) {
         el("button", { class: "btn small", disabled: p.offset === 0, onclick: () => go("files", { ...p, offset: Math.max(0, p.offset - r.limit) }) }, "← Previous"),
         el("span", { class: "muted" }, pageInfo),
         el("button", { class: "btn small", disabled: p.offset + r.limit >= r.count, onclick: () => go("files", { ...p, offset: p.offset + r.limit }) }, "Next →")) : null));
+}
+
+// ---------------------------------------------------------------- Duplicates
+const KEEP_RULES = {
+  oldest: ["Keep the oldest copy", (ms) => [...ms].sort((a, b) => a.mtime - b.mtime)[0]],
+  newest: ["Keep the newest copy", (ms) => [...ms].sort((a, b) => b.mtime - a.mtime)[0]],
+  shortest: ["Keep the one with the shortest path", (ms) => [...ms].sort((a, b) => a.path.length - b.path.length)[0]],
+  downloads: ["Keep the one outside Downloads", (ms) => ms.find((m) => !m.path.includes("/Downloads/")) || ms[0]],
+};
+async function renderDups(params) {
+  const p = { offset: 0, min_size: "", ...params };
+  const r = await api(`/api/duplicates?offset=${p.offset}&limit=100&min_size=${p.min_size}`);
+  if (r.running) {
+    const pr = r.progress;
+    setTimeout(() => state.screen === "dups" && render(), 1000);
+    return el("div", {}, el("h1", {}, "Duplicates"),
+      el("div", { class: "card" }, el("h2", {}, { collecting: "Collecting files…", sampling: "Comparing file samples…",
+        hashing: "Comparing full contents…", saving: "Saving…" }[pr.phase] || "Working…"),
+        el("div", { class: "bar" }, el("span", { style: { width: `${pr.total ? (pr.done / pr.total) * 100 : 0}%` } })),
+        el("p", { class: "muted progress-text" }, `${fmtNum(pr.done)} / ${fmtNum(pr.total)} files · ${fmtBytes(pr.bytes)} read`),
+        el("button", { class: "btn", onclick: () => api("/api/duplicates/cancel", {}).then(render) }, "Cancel")));
+  }
+  const start = (min) => api("/api/duplicates/start", min ? { min_size: min } : {}).then(render).catch((e) => toast(e.message));
+  const keep = {};  // group id -> kept path
+  const applyRule = (rule) => {
+    for (const g of r.groups) {
+      const k = KEEP_RULES[rule][1](g.members);
+      keep[g.id] = k.path;
+      for (const m of g.members) {
+        if (m.path === k.path) selection.delete(m.path);
+        else selection.set(m.path, { path: m.path, size: g.size });
+      }
+    }
+    renderSelbar();
+    render();
+  };
+  const sizeSel = el("select", { "aria-label": "Minimum size", onchange: (e) => go("dups", { min_size: e.target.value }) },
+    [["", "All sizes (≥ 1 KB)"], [1024 ** 2, "≥ 1 MB"], [10 * 1024 ** 2, "≥ 10 MB"], [100 * 1024 ** 2, "≥ 100 MB"]]
+      .map(([v, l]) => el("option", { value: v, selected: String(p.min_size) === String(v) }, l)));
+  return el("div", {},
+    el("h1", {}, "Duplicates"),
+    el("p", { class: "sub" }, "Files with exactly the same contents (compared byte for byte by hash), ≥ 1 KB. ",
+      "Only your own files and model files are compared — identical files inside libraries are normal."),
+    el("div", { class: "toolbar" },
+      el("button", { class: "btn primary", onclick: () => start() }, r.finished ? "Search again" : "Find duplicates"),
+      r.finished ? el("span", { class: "muted" }, `Last search ${fmtAge(r.finished)} · ${fmtNum(r.group_count)} groups · `,
+        el("strong", {}, `${fmtBytes(r.wasted)} wasted`)) : null,
+      r.progress.error ? el("span", { class: "notice" }, r.progress.error) : null),
+    r.groups.length ? el("div", { class: "toolbar" }, el("span", { class: "muted" }, "Select the extra copies automatically:"),
+      Object.entries(KEEP_RULES).map(([k, [label]]) => el("button", { class: "btn small", onclick: () => applyRule(k) }, label)),
+      el("span", { style: { flex: 1 } }), sizeSel) : null,
+    r.groups.map((g) => el("details", { class: "group", open: g.size > 50 * 1024 ** 2 },
+      el("summary", {}, el("strong", { style: { flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+        g.members[0].path.split("/").pop()),
+        el("span", { class: "badge" }, `${g.count} copies × ${fmtBytes(g.size)}`),
+        el("span", { class: "num", style: { width: "130px" } }, `${fmtBytes(g.wasted)} wasted`)),
+      el("div", {}, table([
+        { label: "Copy", cls: "path", render: (m) => pathCell(m.path) },
+        { label: "Modified", width: "120px", render: (m) => fmtDate(m.mtime) },
+        { label: "", width: "70px", render: (m) => (keep[g.id] === m.path ? el("span", { class: "badge" }, "keep") : "") },
+      ], g.members, { select: (m) => ({ path: m.path, size: g.size }), actions: (m) => rowActions(m.path, g.size) })))),
+    !r.groups.length && r.finished ? el("div", { class: "card empty" }, "No duplicates found.") : null,
+    !r.finished ? el("div", { class: "card empty" }, "Click “Find duplicates” to compare files. The first search takes about a minute.") : null,
+    r.group_count > 100 ? el("div", { class: "toolbar more" },
+      el("button", { class: "btn small", disabled: p.offset === 0, onclick: () => go("dups", { ...p, offset: Math.max(0, p.offset - 100) }) }, "← Previous"),
+      el("span", { class: "muted" }, `groups ${p.offset + 1}–${Math.min(p.offset + 100, r.group_count)} of ${fmtNum(r.group_count)}`),
+      el("button", { class: "btn small", disabled: p.offset + 100 >= r.group_count, onclick: () => go("dups", { ...p, offset: p.offset + 100 }) }, "Next →")) : null);
 }
 
 // ---------------------------------------------------------------- Environments
@@ -788,7 +856,7 @@ async function renderHistory() {
 
 const OWNER_SCREEN = { model: "models", trash: "trash", venv: "envs", conda_env: "envs", node_modules: "envs", pylib: "libs",
   lang_lib: "libs", toolchain: "toolchains", cache: "caches", build: "caches", logs: "caches", temp: "caches", user: "files" };
-const RENDERERS = { overview: renderOverview, explorer: renderExplorer, files: renderFiles, envs: renderEnvs, libs: renderLibs,
+const RENDERERS = { overview: renderOverview, explorer: renderExplorer, files: renderFiles, dups: renderDups, envs: renderEnvs, libs: renderLibs,
   toolchains: renderToolchains, models: renderModels, caches: renderCaches, trash: renderTrash, history: renderHistory };
 
 // ---------------------------------------------------------------- start
