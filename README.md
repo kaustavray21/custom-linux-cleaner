@@ -36,6 +36,7 @@ Command line:
 
 | Screen | What it shows |
 |---|---|
+| AI Advisor | Daily summary and exact delete suggestions from Gemini, with reasons; tick and Move to Trash (see below) |
 | Overview | Free space per disk, **what is using space** (system, apps' data, caches, venvs, node_modules, models…) and **your files by type** as pie charts, quick wins, biggest folders and files |
 | Explorer | Drill-down pie chart of any folder; click a slice to go in |
 | Your Files | Images (JPEG filter), videos, audio, archives (tar…), disk images, PDFs, documents/slides, datasets (CSV filter), model files, code — with all locations, size/age filters, search |
@@ -48,6 +49,44 @@ Command line:
 | Trash | Everything in the Trash — including private Trash folders of snap/Flatpak apps — with **Restore**, delete permanently and **Empty Trash** |
 | History | Every delete/restore the app has done |
 | Settings | Auto-scan on/off and interval, folders to skip, duplicate minimum size, background service status |
+
+## AI Advisor (optional, Gemini free tier)
+
+Once a day, after the background scan, the app reviews your disk with Google Gemini and saves a
+short summary plus a list of files/folders it suggests deleting, each with a reason.
+
+1. Get a free API key at <https://aistudio.google.com/apikey>.
+2. Put it in `.env` in the app folder (git-ignored): `GEMINI_API_KEY=...`
+   (optional: `GEMINI_MODEL=...`, default `gemini-3.5-flash-lite`).
+3. Run `./install.sh` again so the background service also runs the daily review.
+
+How it works and what it costs:
+
+- **Python does the checking, locally and for free**: big old files, installers already extracted,
+  duplicate copies, stale/broken venvs and `node_modules`, caches, build output, unused models,
+  growth since yesterday. Right before asking, it re-checks each item: still there? open by a
+  running program? uncommitted git work?
+- **One Gemini request** gets that brief (about 7k tokens) and answers with structured JSON; it may
+  ask to look inside up to 8 folders (one or two follow-ups). A daily review uses **1–3 requests**.
+- A shared counter caps usage at **15 requests/day** (configurable up to the free tier's 20),
+  resetting at midnight Pacific time. The rest is for **Ask again** and Explorer's
+  **Ask AI about this folder**.
+- **The AI never deletes anything.** Suggestions go through the normal Move to Trash flow with
+  every safety rule above. Code (not the model) drops suggestions that are protected, excluded,
+  gone, or that you marked **Keep**; anything open or with unsaved git work, and personal files
+  without hard evidence (a kept duplicate, an already-extracted archive), are shown as
+  "Worth a look" instead of "Suggested to move to Trash". Sizes come from the scan.
+- **Privacy**: file/folder names, sizes and dates are sent to Google (your home folder is shown
+  as `~`); file contents never are. Google may use free-tier requests to improve its products.
+  Turn it off in Settings → AI Advisor, or add folders to "Folders to skip".
+
+```bash
+./run.sh ai-status --check-model   # key found? requests used today? model available?
+./run.sh ai-review                 # review now and print the suggestions
+./run.sh ai-review --folder ~/Downloads
+```
+
+Reports are kept 30 days in `~/.local/share/disk-cleaner/ai/`.
 
 ## Safety
 
@@ -70,6 +109,7 @@ Command line:
 | `~/.local/share/disk-cleaner/scan.db` | The saved scan (SQLite) |
 | `~/.local/share/disk-cleaner/hashes.db` | Duplicate-finder results and hash cache |
 | `~/.local/share/disk-cleaner/settings.json` | Settings |
+| `~/.local/share/disk-cleaner/ai/` | AI reports, request counter, "keep" list, size snapshot |
 | `~/.config/systemd/user/disk-cleaner-scan.{service,timer}` | Background scan service |
 
 Background service: `systemctl --user list-timers disk-cleaner-scan.timer` and
@@ -90,4 +130,5 @@ DISK_CLEANER_DEBUG=1 ./run.sh                          # request log + right-cli
 
 Code layout: `disk_cleaner/classify.py` (file types and software-folder rules),
 `scanner.py`, `store.py`, `api.py`, `trash.py`, `duplicates.py`, `models.py`,
-`watcher.py`, `service.py`, `app.py`, UI in `disk_cleaner/static/`.
+`watcher.py`, `service.py`, `app.py`, AI Advisor in `disk_cleaner/ai/` (`config`, `budget`,
+`gemini`, `tools`, `advisor`), UI in `disk_cleaner/static/`.
