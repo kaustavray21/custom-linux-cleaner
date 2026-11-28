@@ -27,13 +27,18 @@ class ServiceTests(unittest.TestCase):
             self.assertIn("OnUnitActiveSec=12h", timer)
             self.assertIn("OnBootSec=10min", timer)
             self.assertIn("-m disk_cleaner scan --quiet", svc)
-            self.assertIn(f"PYTHONPATH={service.PACKAGE_ROOT}", svc)
+            self.assertIn(f'Environment="PYTHONPATH={service.PACKAGE_ROOT}"', svc)
             self.assertIn("IOSchedulingClass=idle", svc)
             self.assertIn(("enable", "--now", "disk-cleaner-scan.timer"), calls)
             service.install(24, enable=False)
             self.assertIn(("disable", "--now", "disk-cleaner-scan.timer"), calls)
             service.uninstall()
             self.assertEqual(os.listdir(d), [])
+
+
+    def test_paths_with_spaces_and_percent(self):
+        text = service.service_text("/home/u/my projects/100% clean")
+        self.assertIn('Environment="PYTHONPATH=/home/u/my projects/100%% clean"', text)
 
 
 if __name__ == "__main__":

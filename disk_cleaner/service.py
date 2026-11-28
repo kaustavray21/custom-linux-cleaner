@@ -26,15 +26,20 @@ def python_bin() -> str:
     return "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 
 
-def service_text() -> str:
+def _quote(value: str) -> str:
+    """Quote a value for a systemd unit file (paths may contain spaces or '%')."""
+    value = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{value}"'
+
+
+def service_text(package_root: str = PACKAGE_ROOT) -> str:
     return f"""[Unit]
 Description=Disk Cleaner background scan
-Documentation=file://{PACKAGE_ROOT}/README.md
 
 [Service]
 Type=oneshot
-Environment=PYTHONPATH={PACKAGE_ROOT}
-ExecStart={python_bin()} -m disk_cleaner scan --quiet
+Environment={_quote("PYTHONPATH=" + package_root)}
+ExecStart={_quote(python_bin())} -m disk_cleaner scan --quiet
 Nice=19
 IOSchedulingClass=idle
 CPUSchedulingPolicy=idle

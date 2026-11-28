@@ -21,10 +21,10 @@ cat > "$APPS/disk-cleaner.desktop" <<DESKTOP
 Type=Application
 Name=Disk Cleaner
 Comment=See what is using disk space and clean it up safely
-Exec=$HERE/run.sh
+Exec="$HERE/run.sh"
 Icon=$HERE/packaging/disk-cleaner.svg
 Terminal=false
-Categories=System;Utility;Filesystem;
+Categories=System;Filesystem;
 Keywords=disk;space;cleaner;duplicates;storage;
 StartupWMClass=disk-cleaner
 DESKTOP
