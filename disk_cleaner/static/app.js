@@ -270,6 +270,10 @@ const SCREENS = [
   ["overview", "Overview"],
   ["explorer", "Explorer"],
   ["files", "Your Files"],
+  ["envs", "Environments"],
+  ["libs", "Libraries"],
+  ["toolchains", "Compilers & Interpreters"],
+  ["caches", "Caches & Junk"],
   ["trash", "Trash"],
   ["history", "History"],
 ];
@@ -364,7 +368,7 @@ async function renderOverview() {
     ["Trash", q.trash, "trash", "Freed only when emptied"],
     [`Virtual envs (${q.venvs.count})`, q.venvs.bytes, "envs", "Python venvs and conda envs"],
     ["node_modules", q.node_modules, "envs", "Reinstallable with npm install"],
-    ["Logs", q.logs, "explorer", "/var/log and similar"],
+    ["Logs", q.logs, "caches", "/var/log and similar"],
   ].map(([label, value, screen, hint]) => el("button", { class: "card tile", title: hint, onclick: () => go(screen) },
     el("span", { class: "value" }, fmtBytes(value)), el("span", { class: "label" }, label)));
 
@@ -523,6 +527,136 @@ async function renderFiles(params) {
         el("button", { class: "btn small", disabled: p.offset + r.limit >= r.count, onclick: () => go("files", { ...p, offset: p.offset + r.limit }) }, "Next →")) : null));
 }
 
+// ---------------------------------------------------------------- Environments
+async function renderEnvs(params) {
+  const r = await api("/api/envs");
+  const kind = params.kind || "venv";
+  const items = r.items.filter((i) => (kind === "venv" ? i.kind === "venv" || i.kind === "conda_env" : i.kind === kind));
+  const max = items[0]?.size || 1;
+  const tabs = el("div", { class: "tabs", role: "tablist" },
+    el("button", { role: "tab", "aria-selected": kind === "venv", onclick: () => go("envs", { kind: "venv" }) },
+      `Python envs · ${r.counts.venv + r.counts.conda_env} · ${fmtBytes(r.sizes.venv + r.sizes.conda_env)}`),
+    el("button", { role: "tab", "aria-selected": kind === "node_modules", onclick: () => go("envs", { kind: "node_modules" }) },
+      `node_modules · ${r.counts.node_modules} · ${fmtBytes(r.sizes.node_modules)}`));
+  const stale = items.filter((i) => i.stale);
+  return el("div", {},
+    el("h1", {}, "Environments"),
+    el("p", { class: "sub" }, kind === "node_modules"
+      ? "Each node_modules folder can be recreated with npm install / pnpm install in its project."
+      : "Python virtual environments and conda envs. A venv can be recreated from the project's requirements, so deleting an unused one is usually safe."),
+    tabs,
+    stale.length ? el("div", { class: "toolbar" }, el("span", { class: "muted" },
+      `${stale.length} not changed in 3+ months (${fmtBytes(stale.reduce((a, i) => a + i.size, 0))})`),
+      el("button", { class: "btn small", onclick: () => { stale.forEach((i) => selection.set(i.path, { path: i.path, size: i.size })); renderSelbar(); render(); } },
+        "Select all unused")) : null,
+    el("div", { class: "card" }, table([
+      { label: "Project", cls: "name", width: "22%", render: (i) => el("span", { title: i.project }, i.label) },
+      { label: "Location", cls: "path", render: (i) => pathCell(i.path) },
+      { label: "Info", width: "210px", render: (i) => [
+        i.detail ? el("span", { class: "badge" }, i.detail) : null, " ",
+        i.broken ? el("span", { class: "badge warn", title: `Base Python missing: ${i.base_python}` }, "Broken") : null,
+        i.stale ? el("span", { class: "badge" }, "Unused 3+ months") : null] },
+      { label: "Last change", width: "120px", render: (i) => fmtAge(i.newest) },
+      { label: "Size", cls: "num", width: "110px", render: (i) => sizeCell(i.size, max) },
+    ], items, { select: (i) => ({ path: i.path, size: i.size }), actions: (i) => rowActions(i.path, i.size, i.label),
+      empty: "None found." })));
+}
+
+// ---------------------------------------------------------------- Libraries
+async function renderLibs(params) {
+  const r = await api("/api/libs");
+  const q = (params.q || "").toLowerCase();
+  const pk = r.packages.filter((g) => !q || g.name.includes(q));
+  const max = pk[0]?.size || 1;
+  const search = el("input", { type: "search", placeholder: "Find a package…", value: params.q || "",
+    onkeydown: (e) => { if (e.key === "Enter") go("libs", { q: e.target.value }); } });
+  const multi = r.packages.filter((g) => g.copies > 1);
+  return el("div", {},
+    el("h1", {}, "Libraries"),
+    el("p", { class: "sub" }, `${fmtNum(r.package_count)} Python packages using ${fmtBytes(r.total)} across all environments. `,
+      `${multi.length} are installed in more than one place.`),
+    el("div", { class: "toolbar" }, search),
+    el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("h2", {}, "Python packages (all environments combined)"),
+      pk.slice(0, 300).map((g) => el("details", { class: "group" },
+        el("summary", {}, el("strong", { style: { flex: 1 } }, g.name),
+          el("span", { class: "badge" }, `${g.copies} ${g.copies > 1 ? "copies" : "copy"}`),
+          el("span", { class: "num", style: { width: "110px" } }, sizeCell(g.size, max))),
+        el("div", {}, table([
+          { label: "Environment", width: "28%", cls: "name", render: (l) => l.env ? [l.env, " ", el("span", { class: "badge" }, l.env_kind)] : el("span", { class: "muted" }, l.env_kind) },
+          { label: "site-packages", cls: "path", render: (l) => pathCell(l.site) },
+          { label: "Size", cls: "num", width: "100px", render: (l) => fmtBytes(l.size) },
+        ], g.locations, {
+          select: (l) => ({ path: l.paths[0], size: l.size, warn: "Removes a package from an environment; prefer pip uninstall" }),
+          actions: (l) => el("button", { class: "btn small", onclick: () => openFolder(l.paths[0]) }, "Open") }))))),
+    el("div", { class: "card" }, el("h2", {}, "Other libraries & SDK package stores"),
+      table([
+        { label: "Name", cls: "name", render: (i) => i.label },
+        { label: "Location", cls: "path", render: (i) => pathCell(i.path) },
+        { label: "Size", cls: "num", width: "110px", render: (i) => fmtBytes(i.size) },
+      ], r.other, { select: (i) => ({ path: i.path, size: i.size }), actions: (i) => rowActions(i.path, i.size, i.label) })));
+}
+
+// ---------------------------------------------------------------- Toolchains
+async function renderToolchains() {
+  const r = await api("/api/toolchains");
+  const top = r.items.filter((i) => !i.parent);
+  const kids = (p) => r.items.filter((i) => i.parent === p);
+  const max = top[0]?.size || 1;
+  const rows = [];
+  const add = (i, depth) => { rows.push({ ...i, depth }); kids(i.path).forEach((k) => add(k, depth + 1)); };
+  top.forEach((i) => add(i, 0));
+  return el("div", {},
+    el("h1", {}, "Compilers & Interpreters"),
+    el("p", { class: "sub" }, "Python, Java, Node, Go, Rust, GCC/LLVM, CUDA and other toolchains found on this system. ",
+      "Removing one can break programs that use it — system ones (/usr) should be removed with apt."),
+    el("div", { class: "card" }, table([
+      { label: "Toolchain", cls: "name", render: (i) => el("span", { style: { paddingLeft: `${i.depth * 22}px` }, title: i.path },
+        i.depth ? "↳ " : "", i.label) },
+      { label: "Location", cls: "path", render: (i) => pathCell(i.path) },
+      { label: "Last change", width: "120px", render: (i) => fmtAge(i.newest) },
+      { label: "Size", cls: "num", width: "110px", render: (i) => sizeCell(i.size, max) },
+    ], rows, { select: (i) => ({ path: i.path, size: i.size, warn: "Compiler/interpreter: programs using it will break" }),
+      actions: (i) => rowActions(i.path, i.size, i.label, { warn: "Compiler/interpreter: programs using it will break" }),
+      empty: "None found." })));
+}
+
+// ---------------------------------------------------------------- Caches & junk
+async function renderCaches() {
+  const r = await api("/api/caches");
+  const max = r.caches[0]?.size || 1;
+  const selectGroup = (items) => { items.forEach((i) => selection.set(i.path, { path: i.path, size: i.size })); renderSelbar(); render(); };
+  return el("div", {},
+    el("h1", {}, "Caches & Junk"),
+    el("p", { class: "sub" }, "Caches are re-created automatically when needed, so they are usually the safest space to free. ",
+      "Close the app that owns a cache before deleting it."),
+    el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("div", { class: "toolbar" }, el("h2", { style: { margin: 0, flex: 1 } }, `Caches · ${fmtBytes(r.cache_total)}`),
+        el("button", { class: "btn small", onclick: () => selectGroup(r.caches) }, "Select all caches")),
+      table([
+        { label: "Cache", cls: "name", width: "26%", render: (i) => i.label },
+        { label: "Location", cls: "path", render: (i) => pathCell(i.path) },
+        { label: "Last change", width: "120px", render: (i) => fmtAge(i.newest) },
+        { label: "Size", cls: "num", width: "110px", render: (i) => sizeCell(i.size, max) },
+      ], r.caches, { select: (i) => ({ path: i.path, size: i.size }), actions: (i) => rowActions(i.path, i.size, i.label) })),
+    el("div", { class: "card", style: { marginBottom: "16px" } }, el("h2", {}, "Build output & bytecode"),
+      r.build_groups.map((g) => el("details", { class: "group" },
+        el("summary", {}, el("strong", { style: { flex: 1 } }, g.label), el("span", { class: "badge" }, `${fmtNum(g.items.length)} folders`),
+          el("span", { class: "num", style: { width: "90px" } }, fmtBytes(g.size)),
+          el("button", { class: "btn small", onclick: (e) => { e.preventDefault(); selectGroup(g.items); } }, "Select all")),
+        el("div", {}, table([
+          { label: "Folder", cls: "path", render: (i) => pathCell(i.path) },
+          { label: "Size", cls: "num", width: "100px", render: (i) => fmtBytes(i.size) },
+        ], g.items.slice(0, 500), { select: (i) => ({ path: i.path, size: i.size }), actions: (i) => rowActions(i.path, i.size) }))))),
+    el("div", { class: "card" }, el("h2", {}, "Logs & temporary files"),
+      el("p", { class: "muted" }, "System logs need administrator rights; use: sudo journalctl --vacuum-size=200M"),
+      table([
+        { label: "Folder", cls: "name", render: (i) => i.label },
+        { label: "Type", width: "160px", render: (i) => el("span", { class: "badge" }, i.kind_label) },
+        { label: "Size", cls: "num", width: "110px", render: (i) => fmtBytes(i.size) },
+      ], r.logs, { actions: (i) => el("button", { class: "btn small", onclick: () => openFolder(i.path) }, "Open") })));
+}
+
 // ---------------------------------------------------------------- Trash
 async function renderTrash() {
   const t = await api("/api/trash");
@@ -616,9 +750,10 @@ async function renderHistory() {
     ], h.items, { empty: "Nothing yet." })));
 }
 
-const OWNER_SCREEN = { trash: "trash" };
-const RENDERERS = { overview: renderOverview, explorer: renderExplorer, files: renderFiles, trash: renderTrash,
-  history: renderHistory };
+const OWNER_SCREEN = { trash: "trash", venv: "envs", conda_env: "envs", node_modules: "envs", pylib: "libs",
+  lang_lib: "libs", toolchain: "toolchains", cache: "caches", build: "caches", logs: "caches", temp: "caches", user: "files" };
+const RENDERERS = { overview: renderOverview, explorer: renderExplorer, files: renderFiles, envs: renderEnvs, libs: renderLibs,
+  toolchains: renderToolchains, caches: renderCaches, trash: renderTrash, history: renderHistory };
 
 // ---------------------------------------------------------------- start
 renderNav();

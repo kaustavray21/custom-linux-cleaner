@@ -114,6 +114,10 @@ class App:
             ("GET", "/api/summary"): self.summary,
             ("GET", "/api/tree"): self.tree,
             ("GET", "/api/files"): self.files,
+            ("GET", "/api/envs"): self.envs,
+            ("GET", "/api/libs"): self.libs,
+            ("GET", "/api/toolchains"): self.toolchains,
+            ("GET", "/api/caches"): self.caches,
             ("POST", "/api/delete"): self.delete,
             ("GET", "/api/trash"): self.trash_list,
             ("POST", "/api/trash/restore"): self.trash_restore,
@@ -317,6 +321,97 @@ class App:
                 for r in self.store.query("SELECT * FROM type_totals WHERE count > 0 ORDER BY bytes DESC")]
         return {"rows": rows, "count": agg["n"], "bytes": agg["b"], "offset": offset, "limit": limit,
                 "exts": ext_rows, "categories": cats}
+
+    # -- environments, libraries, toolchains, caches ---------------------------
+    def _units(self, where: str, args=()) -> list[dict]:
+        rows = self.store.query(
+            "SELECT u.id, u.kind, u.label, u.detail, u.dir_id, u.owner_dir, d.path, d.size, d.count, d.newest "
+            f"FROM units u JOIN dirs d ON d.id = u.dir_id WHERE {where} ORDER BY d.size DESC", args)
+        for r in rows:
+            r["kind_label"] = KINDS.get(r["kind"], r["kind"])
+        return rows
+
+    @staticmethod
+    def _venv_python(path: str) -> tuple[str, bool]:
+        """(base interpreter folder, whether it still exists) from pyvenv.cfg."""
+        try:
+            with open(os.path.join(path, "pyvenv.cfg"), encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    k, _, v = line.partition("=")
+                    if k.strip() == "home":
+                        home = v.strip()
+                        return home, os.path.isdir(home)
+        except OSError:
+            pass
+        return "", True
+
+    def envs(self, q, body):
+        self.need_scan()
+        now = time.time()
+        out = []
+        for r in self._units("u.kind IN ('venv', 'conda_env', 'node_modules') AND u.owner_dir = u.dir_id"):
+            r["project"] = os.path.dirname(r["path"])
+            r["stale"] = bool(r["newest"]) and now - r["newest"] > 90 * 86400
+            r["broken"] = False
+            if r["kind"] == "venv":
+                home, ok = self._venv_python(r["path"])
+                r["base_python"] = home
+                r["broken"] = not ok
+            out.append(r)
+        counts = {k: sum(1 for r in out if r["kind"] == k) for k in ("venv", "conda_env", "node_modules")}
+        sizes = {k: sum(r["size"] for r in out if r["kind"] == k) for k in ("venv", "conda_env", "node_modules")}
+        return {"items": out, "counts": counts, "sizes": sizes}
+
+    def libs(self, q, body):
+        self.need_scan()
+        pkgs = self._units("u.kind = 'pylib' AND u.label != '(bytecode)'")
+        envs = {r["dir_id"]: r for r in self._units("u.kind IN ('venv', 'conda_env', 'toolchain')")}
+        groups: dict[str, dict] = {}
+        for p in pkgs:
+            g = groups.setdefault(p["label"], {"name": p["label"], "size": 0, "locations": {}})
+            g["size"] += p["size"]
+            site = p["detail"]  # the site-packages folder
+            env = envs.get(p["owner_dir"])
+            loc = g["locations"].setdefault(site, {"site": site, "size": 0, "paths": [],
+                                                   "env": env["label"] if env else "",
+                                                   "env_kind": env["kind_label"] if env else "System / user Python"})
+            loc["size"] += p["size"]
+            loc["paths"].append(p["path"])
+        out = []
+        for g in groups.values():
+            g["locations"] = sorted(g["locations"].values(), key=lambda l: -l["size"])
+            g["copies"] = len(g["locations"])
+            out.append(g)
+        out.sort(key=lambda g: -g["size"])
+        other = self._units("u.kind = 'lang_lib' AND u.owner_dir = u.dir_id")
+        total = sum(g["size"] for g in out)
+        return {"packages": out[:600], "package_count": len(out), "total": total, "other": other}
+
+    def toolchains(self, q, body):
+        self.need_scan()
+        items = self._units("u.kind = 'toolchain'")
+        paths = sorted((r["path"] for r in items), key=len)
+        for r in items:
+            parents = [p for p in paths if r["path"].startswith(p.rstrip("/") + "/")]
+            r["parent"] = max(parents, key=len) if parents else None
+        return {"items": items}
+
+    def caches(self, q, body):
+        self.need_scan()
+        caches = [r for r in self._units("u.kind IN ('cache', 'model') AND u.owner_dir = u.dir_id AND u.label != '~/.cache'")
+                  if r["kind"] == "cache"]
+        caches = self.drop_containers(caches)
+        build = self._units("u.kind = 'build' AND u.owner_dir = u.dir_id")
+        groups: dict[str, dict] = {}
+        for b in build:
+            g = groups.setdefault(b["label"] if "/" not in b["label"] else "Project build folders",
+                                  {"label": "", "size": 0, "items": []})
+            g["label"] = b["label"] if "/" not in b["label"] else "Project build folders"
+            g["size"] += b["size"]
+            g["items"].append(b)
+        logs = self._units("u.kind IN ('logs', 'temp')")
+        return {"caches": caches, "build_groups": sorted(groups.values(), key=lambda g: -g["size"]),
+                "logs": logs, "cache_total": sum(c["size"] for c in caches)}
 
     # -- deleting ------------------------------------------------------------
     BIG_DELETE = 10 * 1024 ** 3
