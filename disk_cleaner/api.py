@@ -157,10 +157,11 @@ class AppsManager:
 
     TTL = 120
 
-    def __init__(self, store: Store, scans: "ScanManager", admin: AdminSession):
+    def __init__(self, store: Store, scans: "ScanManager", admin: AdminSession, on_change=lambda: None):
         self.store = store
         self.scans = scans
         self.admin = admin
+        self.on_change = on_change
         self.lock = threading.Lock()
         self.data: dict | None = None
         self.job: dict = {"running": False}
@@ -225,6 +226,7 @@ class AppsManager:
                 self.job["running"] = False
                 self.job["status"] = "Done" if self.job.get("ok") else "Failed"
                 self.invalidate()
+                self.on_change()
                 if self.job.get("ok"):
                     try:
                         self.scans.start()  # refresh sizes in the background
@@ -256,7 +258,8 @@ class App:
         self.ai = AiManager(self.store)
         self.admin = AdminSession()
         self.admin_error = ""
-        self.apps = AppsManager(self.store, self.scans, self.admin)
+        self.changes = 0  # bumped whenever something is deleted/uninstalled; every screen re-renders
+        self.apps = AppsManager(self.store, self.scans, self.admin, on_change=self.changed)
         self.routes = {
             ("GET", "/api/status"): self.status,
             ("POST", "/api/scan"): self.start_scan,
@@ -301,6 +304,11 @@ class App:
         }
 
     # -- helpers ---------------------------------------------------------
+    def changed(self) -> None:
+        """Something on disk changed (deleted, restored, uninstalled): all screens refresh."""
+        self.changes += 1
+        self.apps.invalidate()
+
     def need_scan(self):
         if not self.store.has_scan:
             raise ApiError(404, "No scan yet")
@@ -345,6 +353,8 @@ class App:
             "last_scan": meta.get("finished"),
             "auto": self.auto.status() if self.auto else None,
             "now": time.time(),
+            # Any change -> the UI re-renders whatever screen is open (scan, delete, uninstall, AI review).
+            "version": f"{self.changes}-{self.scans.db_mtime}-{self.ai.last_id}-{int(self.ai.running)}",
         }
 
     def start_scan(self, q, body):
@@ -589,6 +599,7 @@ class App:
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             raise ApiError(400, str(exc)) from exc
         trash.log_action("ollama_rm", path=f"ollama:{name}", how=how)
+        self.changed()
         return {"ok": True, "how": how}
 
     # -- settings & background service -----------------------------------------
@@ -704,9 +715,15 @@ class App:
                 trash.log_action(mode, path=p, size=info["size"])
             except trash.DeleteError as exc:
                 entry["error"] = str(exc)
+                if "administrator" in entry["error"]:
+                    hint = appsmod.owner_hint(p)
+                    if hint:
+                        entry["error"] += " " + hint
             except OSError as exc:
                 entry["error"] = exc.strerror or str(exc)
             results.append(entry)
+        if freed or any(r["ok"] for r in results):
+            self.changed()
         return {"results": results, "freed": freed}
 
     def trash_list(self, q, body):
@@ -722,6 +739,7 @@ class App:
                 results.append({"id": item_id, "ok": True, "path": dest})
             except (trash.DeleteError, OSError) as exc:
                 results.append({"id": item_id, "ok": False, "error": str(exc)})
+        self.changed()
         return {"results": results}
 
     def trash_delete(self, q, body):
@@ -734,6 +752,7 @@ class App:
                 results.append({"id": item_id, "ok": True})
             except (trash.DeleteError, OSError) as exc:
                 results.append({"id": item_id, "ok": False, "error": str(exc)})
+        self.changed()
         return {"results": results, "freed": freed}
 
     def trash_empty(self, q, body):
@@ -746,6 +765,7 @@ class App:
                     if d:
                         for child in self.store.query("SELECT path FROM dirs WHERE parent=?", (d["id"],)):
                             self.store.forget_path(child["path"])
+        self.changed()
         return {"freed": freed, "errors": errors[:20]}
 
     def history(self, q, body):
@@ -767,9 +787,25 @@ class App:
         return {"ok": True}
 
     # -- AI Advisor -------------------------------------------------------------
+    def live_report(self, report: dict | None) -> dict | None:
+        """Hide suggestions for things deleted or uninstalled since the report was written."""
+        if not report:
+            return report
+        before = len(report.get("suggestions", [])) + len(report.get("apps", []))
+        report["suggestions"] = [s for s in report.get("suggestions", []) if os.path.lexists(s["path"])]
+        if report.get("apps"):
+            try:
+                installed = {a["id"] for a in self.apps.get()["apps"]}
+                report["apps"] = [a for a in report["apps"] if a["app_id"] in installed]
+            except Exception:
+                pass
+        report["trash_bytes"] = sum(s["size"] for s in report["suggestions"] if s["action"] == "trash")
+        report["gone"] = before - len(report["suggestions"]) - len(report.get("apps", []))
+        return report
+
     def ai_status(self, q, body):
         settings = ai_config.ai_settings()
-        latest = ai_advisor.load_report()
+        latest = self.live_report(ai_advisor.load_report())
         return {
             "settings": settings,
             "key_found": bool(ai_config.api_key()),
@@ -784,7 +820,7 @@ class App:
         report = ai_advisor.load_report(q.get("id") or None)
         if report is None:
             raise ApiError(404, "Report not found.")
-        return report
+        return self.live_report(report)
 
     def ai_reports(self, q, body):
         return {"items": ai_advisor.list_reports()}

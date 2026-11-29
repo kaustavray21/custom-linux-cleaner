@@ -142,6 +142,19 @@ class ApiTests(unittest.TestCase):
             env.stop()
             fake.close()
 
+    def test_changes_refresh_everything_and_ai_reports_hide_deleted(self):
+        v0 = self.app.status({}, {})["version"]
+        csv = os.path.join(self.home, "Downloads", "data", "train.csv")
+        report = {"suggestions": [{"path": csv, "size": 5, "action": "trash"},
+                                  {"path": os.path.join(self.home, "Documents", "report.pdf"), "size": 7, "action": "review"}],
+                  "apps": []}
+        self.assertEqual(self.app.live_report(dict(report))["trash_bytes"], 5)
+        self.app.delete({}, {"paths": [csv], "mode": "trash"})
+        self.assertNotEqual(self.app.status({}, {})["version"], v0)
+        live = self.app.live_report(dict(report))
+        self.assertEqual([s["action"] for s in live["suggestions"]], ["review"])
+        self.assertEqual((live["gone"], live["trash_bytes"]), (1, 0))
+
     def test_apps_endpoints(self):
         from disk_cleaner import api as apimod
         icon = os.path.join(self.tmp.name, "icon.png")

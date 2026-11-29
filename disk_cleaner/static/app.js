@@ -313,7 +313,7 @@ async function render() {
     main.replaceChildren(el("div", { class: "empty" }, `Could not load this screen: ${e.message}`));
   }
 }
-function refresh() { render(); }
+function refresh() { pollStatus(); }
 
 // ---------------------------------------------------------------- scan status
 async function startScan() {
@@ -321,6 +321,7 @@ async function startScan() {
   catch (e) { toast(e.message); }
 }
 let lastScanSeen = null;
+let lastVersion = null;
 async function pollStatus() {
   clearTimeout(pollStatus.timer);
   try {
@@ -328,13 +329,23 @@ async function pollStatus() {
     const first = state.status == null;
     state.status = st;
     renderScanBox();
-    if (first || st.last_scan !== lastScanSeen) {
+    // Re-render the open screen whenever anything changed: a scan, a delete, an uninstall, an AI review.
+    if (first || st.last_scan !== lastScanSeen || st.version !== lastVersion) {
       lastScanSeen = st.last_scan;
+      lastVersion = st.version;
+      if (!first && document.activeElement?.matches?.("input[type=search], textarea")) {
+        pollStatus.pending = true;  // don't wipe what the user is typing; refresh on next poll
+      } else {
+        pollStatus.pending = false;
+        render();
+      }
+    } else if (pollStatus.pending && !document.activeElement?.matches?.("input[type=search], textarea")) {
+      pollStatus.pending = false;
       render();
     }
   } catch (e) { /* server going away */ }
   const busy = state.status && (state.status.scanning || state.status.service_scanning);
-  pollStatus.timer = setTimeout(pollStatus, busy ? 1000 : 15000);
+  pollStatus.timer = setTimeout(pollStatus, busy ? 1000 : 4000);
 }
 function renderScanBox() {
   const st = state.status;
@@ -519,6 +530,7 @@ async function renderAdvisor(params) {
         a.action === "remove" ? el("button", { class: "btn small danger-outline", onclick: () => uninstallModal({ id: a.app_id, name: a.name }) }, "Uninstall") : null, " ",
         el("button", { class: "btn small", title: "Don't suggest this app again", onclick: async () => {
           await api("/api/ai/keep", { app_id: a.app_id, keep: true }); toast("Won't suggest it again"); } }, "Keep")] })) : null,
+    report.gone ? el("p", { class: "muted" }, `${report.gone} suggestion(s) hidden: already deleted or uninstalled.`) : null,
     el("p", { class: "muted" }, `${report.candidates} candidates checked locally · ${report.requests} AI request(s)`,
       report.dropped ? ` · ${report.dropped} suggestion(s) dropped by safety checks` : ""),
     st.keep.length ? el("details", { class: "group" }, el("summary", {}, el("strong", {}, `Never suggest (${st.keep.length})`)),
@@ -584,7 +596,7 @@ async function renderExplorer(params) {
 }
 
 // ---------------------------------------------------------------- Applications
-const SOURCE_LABEL = { apt: "APT", snap: "Snap", flatpak: "Flatpak", manual: "Installed manually", webapp: "Web app" };
+const SOURCE_LABEL = { apt: "APT", snap: "Snap", flatpak: "Flatpak", manual: "Installed manually", webapp: "Web app", script: "Install script" };
 function appIcon(id, hasIcon, name, size = 32) {
   const fallback = () => el("span", { class: "app-icon placeholder", style: { width: `${size}px`, height: `${size}px` } },
     (name || "?").trim().charAt(0).toUpperCase());
@@ -606,7 +618,7 @@ async function pollAppsJob() {
     if (job.running) { pollAppsJob.timer = setTimeout(pollAppsJob, 1500); if (state.screen === "apps") renderJobBox(job); return; }
     if (job.ok === true) toast(`${job.name}: done${job.errors?.length ? ` (${job.errors.length} file(s) not moved)` : ""}`, 6000);
     else if (job.ok === false) toast(`${job.name}: ${job.error}`, 10000);
-    if (["apps", "advisor"].includes(state.screen)) render();
+    pollStatus();  // every screen picks up the change
   } catch (e) { toast(e.message); }
 }
 function renderJobBox(job) {
@@ -644,7 +656,7 @@ function uninstallModal(app) {
       el("div", {}, el("strong", {}, plan.source === "apt" ? "Packages removed by apt:" : "Removes:"),
         el("ul", {}, plan.packages.slice(0, 40).map((p) => el("li", {}, p)),
           plan.packages.length > 40 ? el("li", {}, `…and ${plan.packages.length - 40} more`) : null)),
-      el("label", {}, dataBox, " Also delete its settings and data",
+      el("label", {}, dataBox, app.id === "script:ollama" ? " Also delete downloaded models, settings and the 'ollama' system user" : " Also delete its settings and data",
         removeData && plan.data_bytes ? ` (${fmtBytes(plan.data_bytes)}, moved to Trash)` : ""),
       removeData && plan.trash_paths.length ? el("ul", { class: "muted" }, plan.trash_paths.map((p) => el("li", {}, p))) : null,
       plan.warnings.map((w) => el("div", { class: "notice" }, w)),
@@ -771,7 +783,7 @@ async function renderApps(params) {
     box.replaceChildren(table([
       { label: "App", cls: "name", render: (a) => el("div", { class: "app-cell" }, appIcon(a.id, a.has_icon, a.name),
         el("div", { style: { minWidth: 0 } }, el("div", { class: "app-name", title: a.name }, a.name,
-          a.running ? el("span", { class: "badge good" }, " running") : null),
+          a.running ? el("span", { class: "badge good" }, a.service ? " service running" : " running") : null),
           el("details", { class: "app-more" }, el("summary", { class: "muted" }, a.comment || a.package),
             el("div", { class: "muted" }, `Package: ${a.package}${a.version ? ` · ${a.version}` : ""}`,
               a.install_dir ? ` · ${a.install_dir}` : ""),
