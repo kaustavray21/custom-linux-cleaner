@@ -190,6 +190,18 @@ class AppsTests(unittest.TestCase):
         self.assertEqual(apps.parse_human_size("1.1 GB"), 1_100_000_000)
         self.assertEqual(apps.exec_command("env FOO=1 /opt/x/run %U"), "/opt/x/run")
         self.assertEqual(apps.parse_dpkg_owners("a, b: /p\ndiversion by x from: /q\n"), {"/p": "a"})
+        self.assertEqual(apps.parse_apt_sim("Purg a [1]\nRemv b [2]\nPurg a [1]\nInst c\n"), ["a", "b"])
+
+    def test_root_owned_manual_install_uses_password_prompt(self):
+        item = {"id": "manual:/opt/SomeApp", "name": "SomeApp", "source": "manual", "install_dir": "/opt/SomeApp",
+                "blocked": "", "desktop_files": [], "data": [], "cache": [], "size": 0}
+        with mock.patch.object(apps.os.path, "islink", return_value=False):
+            p = apps.plan_uninstall(item, False, run=self.run, home=self.home)
+        self.assertTrue(p["needs_admin"])
+        self.assertEqual(p["root_cmds"][0][1:], ["-rf", "--", "/opt/SomeApp"])
+        item["install_dir"] = "/etc"
+        with self.assertRaises(apps.PlanError):
+            apps.plan_uninstall(item, False, run=self.run, home=self.home)
 
 
 if __name__ == "__main__":

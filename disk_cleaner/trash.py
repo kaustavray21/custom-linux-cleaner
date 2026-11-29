@@ -47,14 +47,20 @@ def real_target(path: str) -> str:
     return os.path.join(os.path.realpath(parent), name) if name else path
 
 
-def check_deletable(path: str, trash_dirs: list[str] | None = None) -> str:
-    """Return the resolved path or raise DeleteError explaining why not."""
+def check_protected(path: str) -> str:
+    """Return the resolved path or raise DeleteError if it is a protected system location."""
     real = real_target(path)
     if real in PROTECTED_EXACT:
         raise DeleteError("This folder is protected and can't be deleted.")
     for tree in PROTECTED_TREES:
         if real == tree or real.startswith(tree + "/"):
             raise DeleteError(f"Files under {tree} are protected.")
+    return real
+
+
+def check_deletable(path: str, trash_dirs: list[str] | None = None) -> str:
+    """Return the resolved path or raise DeleteError explaining why not."""
+    real = check_protected(path)
     for t in trash_dirs or []:
         if real == t or real == os.path.join(t, "files") or real == os.path.join(t, "info"):
             raise DeleteError("Use Empty Trash to clear the Trash.")

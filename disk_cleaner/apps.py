@@ -142,7 +142,12 @@ def parse_snap_list(text: str) -> list[dict]:
 
 def parse_apt_sim(text: str) -> list[str]:
     """Package names an ``apt-get -s remove/autoremove`` would remove."""
-    return [line.split()[1] for line in text.splitlines() if line.startswith("Remv ") and len(line.split()) > 1]
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) > 1 and parts[0] in ("Remv", "Purg") and parts[1] not in out:
+            out.append(parts[1])
+    return out
 
 
 def parse_dpkg_owners(text: str) -> dict[str, str]:
@@ -649,6 +654,8 @@ def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: di
         if rc != 0:
             raise PlanError(f"apt can't remove it: {(err or out).strip()[-300:]}")
         packages = parse_apt_sim(out)
+        if not packages:
+            raise PlanError(f"apt reports nothing to remove for {package}.")
         debs = apps_debs or {}
         bad = [p for p in packages if p in debs and debs[p]["blocked"]]
         bad += [p for p in packages if p.split(":")[0] in PROTECTED_DEBS or p.startswith("ubuntu-desktop")]
@@ -688,7 +695,10 @@ def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: di
     elif source == "manual":
         d = item.get("install_dir", "")
         if d:
-            real = trash.check_deletable(d)
+            try:
+                real = trash.check_protected(d)
+            except trash.DeleteError as exc:
+                raise PlanError(str(exc)) from None
             if real != d or os.path.islink(d):
                 raise PlanError("Install folder is a link; remove it by hand.")
             if not (d.startswith("/opt/") or d.startswith(home.rstrip("/") + "/")):
