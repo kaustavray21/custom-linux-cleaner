@@ -91,7 +91,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(self.kind(f"{HOME}/.npm"), "cache")
         self.assertEqual(self.kind(f"{HOME}/.npm-global"), "lang_lib")
         self.assertEqual(self.kind(f"{HOME}/R"), "lang_lib")
-        self.assertEqual(self.kind(f"{HOME}/.config"), None)
+        self.assertEqual(self.kind(f"{HOME}/.config"), "app_data")  # loose files in it are app settings
         self.assertEqual(self.kind(f"{HOME}/.config/Code"), "app_data")
         self.assertEqual(self.kind(f"{HOME}/.vscode"), "app_data")
         self.assertEqual(self.kind(f"{HOME}/.local/share/Trash"), "trash")

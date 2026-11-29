@@ -24,7 +24,7 @@ from .cli import ScanLock, load_settings, run_scan, save_settings
 from .scanner import Progress
 from . import apps as appsmod
 from .admin import AdminError, AdminSession
-from . import models, service, trash
+from . import desktop, models, service, trash
 from .ai import advisor as ai_advisor
 from .ai import config as ai_config
 from .ai.budget import Budget
@@ -376,7 +376,8 @@ class App:
                     for r in s.query("SELECT * FROM owner_totals WHERE bytes > 0 ORDER BY bytes DESC")]
         top_items = s.query(
             "SELECT d.path, d.size, d.newest, u.kind, u.label, u.detail FROM units u JOIN dirs d ON d.id = u.dir_id "
-            "WHERE u.owner_dir = u.dir_id AND u.kind NOT IN ('system', 'temp') AND u.label != '~/.cache' "
+            "WHERE u.owner_dir = u.dir_id AND u.kind NOT IN ('system', 'temp') "
+            "AND u.label NOT IN ('~/.cache', '~/.config', '~/.local', '~/.var') "
             "ORDER BY d.size DESC LIMIT 80")
         top_items = self.drop_containers(top_items)[:25]
         for item in top_items:
@@ -652,6 +653,10 @@ class App:
         f = self._finder()
         res = f.results(offset=int(q.get("offset", 0)), limit=int(q.get("limit", 100)),
                         min_size=int(q.get("min_size") or 0))
+        files = desktop.in_use()
+        for g in res["groups"]:
+            for m in g["members"]:
+                m["in_use"] = desktop.used_by(m["path"], files)
         res["running"] = f.running
         res["progress"] = f.progress.snapshot()
         return res
@@ -699,10 +704,14 @@ class App:
         if risky and body.get("confirm") != "DELETE":
             raise ApiError(428, "Type DELETE to confirm this deletion.")
         results, freed = [], 0
+        desktop_files = desktop.in_use()
         for p in paths:
             info = infos[p]
             entry = {"path": p, "ok": False}
             try:
+                used = desktop.used_by(p, desktop_files)
+                if used:
+                    raise trash.DeleteError(f"This is {used}. Choose another one first, then delete it.")
                 if info is None:
                     raise trash.DeleteError("Not part of the saved scan; rescan first.")
                 if mode == "trash":

@@ -301,7 +301,10 @@ class Classifier:
             if top == "snap":
                 return Unit("app_data", "Snap apps' data", False)
             if top in (".local", ".config", ".var"):
-                return None  # containers; their children become units
+                # Containers: their sub-folders become units of their own, but loose files
+                # directly inside (e.g. ~/.config/background = the wallpaper) are app settings,
+                # never "your files".
+                return Unit("app_data", f"~/{top}", False)
             if top.startswith(".") and top not in (".ssh", ".gnupg"):
                 return Unit("app_data", top, False)
             return None

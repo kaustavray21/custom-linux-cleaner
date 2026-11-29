@@ -932,7 +932,8 @@ async function renderDups(params) {
   const keep = {};  // group id -> kept path
   const applyRule = (rule) => {
     for (const g of r.groups) {
-      const k = KEEP_RULES[rule][1](g.members);
+      // Always keep the copy the desktop is using (e.g. the wallpaper), whatever the rule says.
+      const k = g.members.find((m) => m.in_use) || KEEP_RULES[rule][1](g.members);
       keep[g.id] = k.path;
       for (const m of g.members) {
         if (m.path === k.path) selection.delete(m.path);
@@ -965,8 +966,10 @@ async function renderDups(params) {
       el("div", {}, table([
         { label: "Copy", cls: "path", render: (m) => pathCell(m.path) },
         { label: "Modified", width: "120px", render: (m) => fmtDate(m.mtime) },
-        { label: "", width: "70px", render: (m) => (keep[g.id] === m.path ? el("span", { class: "badge" }, "keep") : "") },
-      ], g.members, { select: (m) => ({ path: m.path, size: g.size }), actions: (m) => rowActions(m.path, g.size) })))),
+        { label: "", width: "170px", render: (m) => [keep[g.id] === m.path ? el("span", { class: "badge" }, "keep") : "",
+          m.in_use ? el("span", { class: "badge warn", title: "The desktop uses this file; it can't be deleted" }, ` ${m.in_use}`) : ""] },
+      ], g.members, { select: (m) => (m.in_use ? null : { path: m.path, size: g.size }),
+        actions: (m) => (m.in_use ? el("button", { class: "btn small", onclick: () => openFolder(m.path) }, "Open") : rowActions(m.path, g.size)) })))),
     !r.groups.length && r.finished ? el("div", { class: "card empty" }, "No duplicates found.") : null,
     !r.finished ? el("div", { class: "card empty" }, "Click “Find duplicates” to compare files. The first search takes about a minute.") : null,
     r.group_count > 100 ? el("div", { class: "toolbar more" },

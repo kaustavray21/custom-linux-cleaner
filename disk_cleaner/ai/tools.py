@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import time
 
-from .. import models, trash
+from .. import desktop, models, trash
 from ..classify import CATEGORY_LABELS, KINDS
 from ..duplicates import DuplicateFinder, hashes_db_path
 from ..scanner import human
@@ -71,6 +71,7 @@ class Collector:
         self.keep = keep or []
         self.now = now or time.time()
         self.items: dict[str, dict] = {}
+        self.desktop_files = desktop.in_use()
 
     # -- helpers ---------------------------------------------------------------
     def short(self, path: str) -> str:
@@ -84,6 +85,8 @@ class Collector:
         personal files can only be suggested for Trash with proof."""
         if under(path, self.exclude) or under(path, self.keep):
             return
+        if desktop.used_by(path, self.desktop_files):
+            return  # e.g. the current wallpaper
         try:
             trash.check_deletable(path)
         except trash.DeleteError:
