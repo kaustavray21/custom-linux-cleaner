@@ -142,6 +142,66 @@ class ApiTests(unittest.TestCase):
             env.stop()
             fake.close()
 
+    def test_apps_endpoints(self):
+        from disk_cleaner import api as apimod
+        icon = os.path.join(self.tmp.name, "icon.png")
+        write(icon, 20)
+        app = {"id": "snap:spotify", "name": "Spotify", "source": "snap", "package": "spotify", "size": 10,
+               "cache_size": 1, "data_size": 2, "blocked": "", "icon_path": icon, "data": [], "cache": [],
+               "desktop_files": []}
+        data = {"apps": [app], "packages": {"apt": [], "snap": [app], "flatpak": []},
+                "system": {"apt_cache": 5, "snap_old": [], "snap_old_size": 0}, "collected": 0}
+
+        class FakeApps:
+            def __init__(self, store):
+                pass
+
+            def collect(self):
+                return dict(data, collected=__import__("time").time())
+
+        ran = []
+
+        def fake_execute(plan, log=lambda l: None, run=None):
+            ran.append(plan)
+            return {"ok": True, "moved": []}
+
+        with mock.patch.object(apimod.appsmod, "Apps", FakeApps), \
+                mock.patch.object(apimod.appsmod, "execute", fake_execute), \
+                mock.patch.object(self.app.scans, "start", lambda: None):
+            r = self.app.apps_list({}, {})
+            self.assertEqual(r["apps"][0]["name"], "Spotify")
+            self.assertTrue(r["apps"][0]["has_icon"])
+            self.assertNotIn("icon_path", r["apps"][0])
+            plan = self.app.apps_plan({}, {"id": "snap:spotify"})
+            self.assertEqual(plan["packages"], ["spotify"])
+            self.assertNotIn("root_cmds", plan)  # commands never leave the backend
+            with self.assertRaises(ApiError):
+                self.app.apps_plan({}, {"id": "snap:not-installed"})
+            with self.assertRaises(ApiError):
+                self.app.apps_plan({}, {"id": "system:rm-rf"})
+            self.app.apps_run({}, {"id": "snap:spotify"})
+            self.app.apps.thread.join(5)
+            job = self.app.apps_job({}, {})
+            self.assertTrue(job["ok"], job)
+            self.assertEqual(ran[0]["root_cmds"][0][1:], ["remove", "spotify"])
+            # Icons: token may come in the query string (for <img src>), CSP forbids scripts.
+            srv = serve(self.app)
+            try:
+                port = srv.server_address[1]
+                url = f"http://127.0.0.1:{port}/api/apps/icon?id=snap%3Aspotify"
+                with self.assertRaises(urllib.error.HTTPError):
+                    urllib.request.urlopen(url)
+                with urllib.request.urlopen(url + f"&token={self.app.token}") as res:
+                    self.assertEqual(res.headers["Content-Type"], "image/png")
+                    self.assertIn("sandbox", res.headers["Content-Security-Policy"])
+                    self.assertEqual(len(res.read()), 20)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:  # query token only for icons
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/apps?token={self.app.token}")
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from .classify import CATEGORY_LABELS, KINDS
 from .cli import ScanLock, load_settings, run_scan, save_settings
 from .scanner import Progress
+from . import apps as appsmod
 from . import models, service, trash
 from .ai import advisor as ai_advisor
 from .ai import config as ai_config
@@ -143,6 +144,104 @@ class AiManager:
         self.thread.start()
 
 
+class Raw:
+    """A non-JSON response (e.g. an icon)."""
+
+    def __init__(self, data: bytes, ctype: str):
+        self.data, self.ctype = data, ctype
+
+
+class AppsManager:
+    """Caches the installed-apps listing and runs uninstall/clean-up jobs."""
+
+    TTL = 120
+
+    def __init__(self, store: Store, scans: "ScanManager"):
+        self.store = store
+        self.scans = scans
+        self.lock = threading.Lock()
+        self.data: dict | None = None
+        self.job: dict = {"running": False}
+        self.thread: threading.Thread | None = None
+
+    def get(self, fresh: bool = False) -> dict:
+        with self.lock:
+            if fresh or self.data is None or time.time() - self.data["collected"] > self.TTL:
+                self.data = appsmod.Apps(self.store).collect()
+            return self.data
+
+    def invalidate(self) -> None:
+        with self.lock:
+            self.data = None
+
+    def find(self, item_id: str) -> dict:
+        data = self.get()
+        for a in data["apps"]:
+            if a["id"] == item_id:
+                return a
+        for items in data["packages"].values():
+            for p in items:
+                if p["id"] == item_id:
+                    return p
+        raise ApiError(404, "That app or package is no longer installed. Refresh the list.")
+
+    def plan(self, item_id: str, remove_data: bool) -> dict:
+        try:
+            if item_id.startswith("system:"):
+                return appsmod.plan_system(item_id.split(":", 1)[1], self.get()["system"])
+            data = self.get()
+            debs = {p["name"]: p for p in data["packages"]["apt"]}
+            return appsmod.plan_uninstall(self.find(item_id), remove_data, apps_debs=debs)
+        except appsmod.PlanError as exc:
+            raise ApiError(400, str(exc)) from exc
+
+    def start(self, plan: dict) -> None:
+        if self.thread is not None and self.thread.is_alive():
+            raise ApiError(409, "Another install/clean-up action is still running.")
+        self.job = {"running": True, "id": plan["id"], "name": plan["name"], "status": "Starting…",
+                    "started": time.time(), "ok": None, "error": ""}
+
+        def log(line):
+            self.job["status"] = line
+
+        def work():
+            try:
+                res = appsmod.execute(plan, log=log)
+                self.job.update(ok=res["ok"], error=res.get("error", ""), errors=res.get("errors", []))
+                if res["ok"]:
+                    trash.log_action("uninstall" if not plan["id"].startswith("system:") else plan["id"].replace(":", "_"),
+                                     path=f"{plan['source']}:{plan['name']}", size=plan.get("size", 0))
+                    for p in res.get("moved", []):
+                        try:
+                            self.store.forget_path(trash.real_target(p))
+                        except Exception:
+                            pass
+            except Exception as exc:  # surfaced to the UI
+                self.job.update(ok=False, error=f"{type(exc).__name__}: {exc}")
+                traceback.print_exc()
+            finally:
+                self.job["running"] = False
+                self.job["status"] = "Done" if self.job.get("ok") else "Failed"
+                self.invalidate()
+                if self.job.get("ok"):
+                    try:
+                        self.scans.start()  # refresh sizes in the background
+                    except ApiError:
+                        pass
+
+        self.thread = threading.Thread(target=work, name="apps-job", daemon=True)
+        self.thread.start()
+
+
+APP_PUBLIC_DROP = ("icon_path",)
+
+
+def public_app(a: dict) -> dict:
+    out = {k: v for k, v in a.items() if k not in APP_PUBLIC_DROP}
+    out["has_icon"] = bool(a.get("icon_path"))
+    return out
+
+
 class App:
     """Holds shared state and implements the API endpoints."""
 
@@ -153,6 +252,7 @@ class App:
         self.dups: DuplicateFinder | None = None
         self.auto = None  # AutoScanner, attached by the desktop app
         self.ai = AiManager(self.store)
+        self.apps = AppsManager(self.store, self.scans)
         self.routes = {
             ("GET", "/api/status"): self.status,
             ("POST", "/api/scan"): self.start_scan,
@@ -185,6 +285,12 @@ class App:
             ("POST", "/api/ai/review"): self.ai_review,
             ("POST", "/api/ai/keep"): self.ai_keep,
             ("POST", "/api/ai/settings"): self.ai_settings,
+            ("GET", "/api/apps"): self.apps_list,
+            ("GET", "/api/apps/icon"): self.apps_icon,
+            ("GET", "/api/apps/packages"): self.apps_packages,
+            ("POST", "/api/apps/plan"): self.apps_plan,
+            ("POST", "/api/apps/run"): self.apps_run,
+            ("GET", "/api/apps/job"): self.apps_job,
         }
 
     # -- helpers ---------------------------------------------------------
@@ -694,6 +800,55 @@ class App:
         except (ValueError, TypeError) as exc:
             raise ApiError(400, str(exc)) from exc
 
+    # -- Applications ------------------------------------------------------------
+    def apps_list(self, q, body):
+        data = self.apps.get(fresh=q.get("refresh") == "1")
+        apps = [public_app(a) for a in data["apps"]]
+        return {"apps": apps, "system": data["system"], "collected": data["collected"],
+                "counts": {k: len(v) for k, v in data["packages"].items()},
+                "totals": {"size": sum(a["size"] for a in apps), "cache": sum(a["cache_size"] for a in apps),
+                           "data": sum(a["data_size"] for a in apps)},
+                "job": self.apps.job}
+
+    def apps_packages(self, q, body):
+        source = q.get("source", "apt")
+        data = self.apps.get()
+        if source not in data["packages"]:
+            raise ApiError(400, "Unknown source")
+        return {"items": data["packages"][source]}
+
+    def apps_icon(self, q, body):
+        a = next((x for x in self.apps.get()["apps"] if x["id"] == q.get("id")), None)
+        path = a and a.get("icon_path")
+        if not path:
+            raise ApiError(404, "No icon")
+        try:
+            if os.path.getsize(path) > 2 * 1024 * 1024:
+                raise ApiError(404, "Icon too big")
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            raise ApiError(404, "No icon") from None
+        return Raw(data, "image/svg+xml" if path.lower().endswith(".svg") else "image/png")
+
+    def apps_plan(self, q, body):
+        plan = self.apps.plan(str(body.get("id", "")), bool(body.get("remove_data")))
+        return {k: plan[k] for k in ("id", "name", "source", "packages", "warnings", "needs_admin", "size",
+                                     "trash_paths", "confirm")} | {"data_bytes": plan.get("data_bytes", 0)}
+
+    def apps_run(self, q, body):
+        plan = self.apps.plan(str(body.get("id", "")), bool(body.get("remove_data")))
+        if plan["confirm"] and body.get("confirm") != "DELETE":
+            raise ApiError(428, "Type DELETE to confirm.")
+        self.apps.start(plan)
+        return {"ok": True}
+
+    def apps_job(self, q, body):
+        return self.apps.job
+
+
+TOKEN_IN_QUERY = {"/api/apps/icon"}  # <img src> can't send headers
+
 
 def make_handler(app: App):
     class Handler(BaseHTTPRequestHandler):
@@ -703,9 +858,11 @@ def make_handler(app: App):
             if os.environ.get("DISK_CLEANER_DEBUG"):
                 super().log_message(fmt, *args)
 
-        def _send(self, status: int, payload: bytes, ctype: str):
+        def _send(self, status: int, payload: bytes, ctype: str, csp: str = ""):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
+            if csp:
+                self.send_header("Content-Security-Policy", csp)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -718,7 +875,11 @@ def make_handler(app: App):
             url = urlparse(self.path)
             if not url.path.startswith("/api/"):
                 return self._static(url.path)
-            if not secrets.compare_digest(self.headers.get("X-Token", ""), app.token):
+            q = {k: v[-1] for k, v in parse_qs(url.query).items()}
+            token = self.headers.get("X-Token", "")
+            if not token and method == "GET" and url.path in TOKEN_IN_QUERY:
+                token = q.get("token", "")
+            if not secrets.compare_digest(token, app.token):
                 return self._json(403, {"error": "bad token"})
             fn = app.routes.get((method, url.path))
             if fn is None:
@@ -729,9 +890,11 @@ def make_handler(app: App):
                     return self._json(415, {"error": "JSON required"})
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n) or b"{}") if n else {}
-            q = {k: v[-1] for k, v in parse_qs(url.query).items()}
             try:
-                self._json(200, fn(q, body))
+                result = fn(q, body)
+                if isinstance(result, Raw):
+                    return self._send(200, result.data, result.ctype, "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+                self._json(200, result)
             except ApiError as exc:
                 self._json(exc.status, {"error": str(exc)})
             except Exception as exc:
