@@ -270,6 +270,7 @@ const SCREENS = [
   ["overview", "Overview"],
   ["advisor", "AI Advisor"],
   ["explorer", "Explorer"],
+  ["apps", "Applications"],
   ["files", "Your Files"],
   ["dups", "Duplicates"],
   ["envs", "Environments"],
@@ -503,6 +504,21 @@ async function renderAdvisor(params) {
     el("div", { class: "card", style: { marginBottom: "16px" } }, el("h2", {}, "Worth a look"),
       el("p", { class: "muted" }, "Possibly deletable, but check first: personal files, things in use or with unsaved git work."),
       table(cols(max), toReview, { ...opts, empty: "Nothing to review." })),
+    report.apps?.length ? el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("h2", {}, "Applications"),
+      el("p", { class: "muted" }, "Based on when each app was last opened. Removal is only suggested for apps unused for 2+ months."),
+      table([
+        { label: "App", cls: "name", render: (a) => el("div", { class: "app-cell" }, appIcon(a.app_id, a.has_icon, a.name),
+          el("div", { style: { minWidth: 0 } }, el("div", { class: "app-name" }, a.name, " ",
+            el("span", { class: `badge ${a.action === "keep" ? "good" : "warn"}` }, a.action === "keep" ? "keep" : "remove")),
+            el("div", { class: "muted reason" }, a.reason))) },
+        { label: "Source", width: "110px", render: (a) => el("span", { class: "badge" }, SOURCE_LABEL[a.source] || a.source) },
+        { label: "Last opened", width: "120px", render: (a) => (a.last_opened ? fmtAge(a.last_opened) : el("span", { class: "muted", title: "The desktop has no record of opening it" }, "No record")) },
+        { label: "Space", cls: "num", width: "100px", render: (a) => fmtBytes(a.size + a.cache_size + a.data_size) },
+      ], report.apps, { actionsWidth: "170px", actions: (a) => [
+        a.action === "remove" ? el("button", { class: "btn small danger-outline", onclick: () => uninstallModal({ id: a.app_id, name: a.name }) }, "Uninstall") : null, " ",
+        el("button", { class: "btn small", title: "Don't suggest this app again", onclick: async () => {
+          await api("/api/ai/keep", { app_id: a.app_id, keep: true }); toast("Won't suggest it again"); } }, "Keep")] })) : null,
     el("p", { class: "muted" }, `${report.candidates} candidates checked locally · ${report.requests} AI request(s)`,
       report.dropped ? ` · ${report.dropped} suggestion(s) dropped by safety checks` : ""),
     st.keep.length ? el("details", { class: "group" }, el("summary", {}, el("strong", {}, `Never suggest (${st.keep.length})`)),
@@ -565,6 +581,225 @@ async function renderExplorer(params) {
       t.other_files.count ? el("div", { class: "more muted" },
         `${fmtNum(t.other_files.count)} more files in this folder (${fmtBytes(t.other_files.size)}) are part of `,
         `${node.owner_label.toLowerCase()} or too small to list.`) : null));
+}
+
+// ---------------------------------------------------------------- Applications
+const SOURCE_LABEL = { apt: "APT", snap: "Snap", flatpak: "Flatpak", manual: "Installed manually", webapp: "Web app" };
+function appIcon(id, hasIcon, name, size = 32) {
+  const fallback = () => el("span", { class: "app-icon placeholder", style: { width: `${size}px`, height: `${size}px` } },
+    (name || "?").trim().charAt(0).toUpperCase());
+  if (!hasIcon) return fallback();
+  const img = el("img", { class: "app-icon", width: size, height: size, alt: "", loading: "lazy",
+    src: `/api/apps/icon?id=${encodeURIComponent(id)}&token=${encodeURIComponent(TOKEN)}` });
+  img.onerror = () => img.replaceWith(fallback());
+  return img;
+}
+function lastOpened(a, usageKnown) {
+  if (a.last_opened) return fmtAge(a.last_opened);
+  return usageKnown ? el("span", { class: "muted", title: "The desktop has no record of opening it" }, "No record") : "–";
+}
+
+async function pollAppsJob() {
+  clearTimeout(pollAppsJob.timer);
+  try {
+    const job = await api("/api/apps/job");
+    if (job.running) { pollAppsJob.timer = setTimeout(pollAppsJob, 1500); if (state.screen === "apps") renderJobBox(job); return; }
+    if (job.ok === true) toast(`${job.name}: done${job.errors?.length ? ` (${job.errors.length} file(s) not moved)` : ""}`, 6000);
+    else if (job.ok === false) toast(`${job.name}: ${job.error}`, 10000);
+    if (["apps", "advisor"].includes(state.screen)) render();
+  } catch (e) { toast(e.message); }
+}
+function renderJobBox(job) {
+  const box = $("#apps-job");
+  if (!box) return;
+  box.hidden = !job.running;
+  box.replaceChildren(el("strong", {}, `${job.name}: `), job.status || "Working…",
+    el("div", { class: "muted" }, "If a password dialog is open, enter your password there."));
+}
+async function runAppsAction(id, removeData, confirmText) {
+  await api("/api/apps/run", { id, remove_data: removeData, confirm: confirmText || "" });
+  toast("Started");
+  pollAppsJob();
+  if (state.screen === "apps") render(); else go("apps");
+}
+
+function uninstallModal(app) {
+  let removeData = false;
+  const body = el("div", { style: { display: "grid", gap: "10px" } }, el("div", { class: "muted" }, "Checking what will be removed…"));
+  const go_ = el("button", { class: "btn danger", disabled: true }, "Uninstall");
+  const close = modal(el("h2", {}, `Uninstall ${app.name}?`), body,
+    el("div", { class: "buttons" }, el("button", { class: "btn", onclick: () => close() }, "Cancel"), go_));
+  let input = null, plan = null;
+  const load = async () => {
+    go_.disabled = true;
+    try {
+      plan = await api("/api/apps/plan", { id: app.id, remove_data: removeData });
+    } catch (e) {
+      body.replaceChildren(el("div", { class: "notice" }, e.message));
+      return;
+    }
+    input = plan.confirm ? el("input", { placeholder: "Type DELETE to confirm", "aria-label": "Confirmation" }) : null;
+    const dataBox = el("input", { type: "checkbox", checked: removeData, onchange: (e) => { removeData = e.target.checked; load(); } });
+    body.replaceChildren(
+      el("div", {}, el("strong", {}, plan.source === "apt" ? "Packages removed by apt:" : "Removes:"),
+        el("ul", {}, plan.packages.slice(0, 40).map((p) => el("li", {}, p)),
+          plan.packages.length > 40 ? el("li", {}, `…and ${plan.packages.length - 40} more`) : null)),
+      el("label", {}, dataBox, " Also delete its settings and data",
+        removeData && plan.data_bytes ? ` (${fmtBytes(plan.data_bytes)}, moved to Trash)` : ""),
+      removeData && plan.trash_paths.length ? el("ul", { class: "muted" }, plan.trash_paths.map((p) => el("li", {}, p))) : null,
+      plan.warnings.map((w) => el("div", { class: "notice" }, w)),
+      app.running ? el("div", { class: "notice" }, `${app.name} is running. Close it first.`) : null,
+      plan.needs_admin ? el("div", { class: "muted" }, "You'll be asked for your password.") : null,
+      input);
+    go_.disabled = false;
+    if (input) input.focus();
+  };
+  go_.onclick = async () => {
+    if (input && input.value.trim() !== "DELETE") { input.focus(); return; }
+    go_.disabled = true;
+    try { close(); await runAppsAction(app.id, removeData, input ? "DELETE" : ""); }
+    catch (e) { toast(e.message, 8000); }
+  };
+  load();
+}
+
+function clearCacheModal(app) {
+  const items = app.cache.filter((c) => c.size !== 0);
+  const total = items.reduce((a, c) => a + (c.size || 0), 0);
+  const close = modal(el("h2", {}, `Clear ${app.name}'s cache?`),
+    el("div", {}, `${items.length} folder${items.length > 1 ? "s" : ""} · ${fmtBytes(total)}`),
+    el("ul", {}, items.map((c) => el("li", {}, c.path, c.shared ? el("span", { class: "badge warn" }, " shared with another app") : null))),
+    el("div", { class: "muted" }, "Caches are re-created when the app needs them. They are deleted right away (not moved to Trash), so the space is freed now."),
+    app.running ? el("div", { class: "notice" }, `${app.name} is running. Close it first, or it may misbehave.`) : null,
+    el("div", { class: "buttons" }, el("button", { class: "btn", onclick: () => close() }, "Cancel"),
+      el("button", { class: "btn primary", onclick: async (e) => {
+        e.target.disabled = true;
+        try {
+          const res = await api("/api/delete", { paths: items.map((c) => c.path), mode: "permanent", confirm: "DELETE" });
+          close();
+          const failed = res.results.filter((r) => !r.ok);
+          toast(failed.length ? `${failed.length} failed: ${failed[0].error}` : `Cache cleared · ${fmtBytes(res.freed)} freed`, 6000);
+          await api("/api/apps?refresh=1");
+          render();
+        } catch (err) { e.target.disabled = false; toast(err.message); }
+      } }, "Clear cache")));
+}
+
+function systemTile(label, value, sub, action, button, hint) {
+  return el("div", { class: "card tile static", title: hint },
+    el("span", { class: "value" }, fmtBytes(value)), el("span", { class: "label" }, label),
+    sub ? el("span", { class: "label" }, sub) : null,
+    el("div", {}, el("button", { class: "btn small", disabled: !value, onclick: () => {
+      const close = modal(el("h2", {}, `${button}?`), el("div", {}, hint),
+        el("div", { class: "muted" }, "You'll be asked for your password."),
+        el("div", { class: "buttons" }, el("button", { class: "btn", onclick: () => close() }, "Cancel"),
+          el("button", { class: "btn primary", onclick: async () => {
+            close();
+            try { await runAppsAction(`system:${action}`, false); } catch (e) { toast(e.message, 8000); }
+          } }, button)));
+    } }, button)));
+}
+
+async function renderApps(params) {
+  const tab = params.tab || "apps";
+  const r = await api("/api/apps" + (params.refresh ? "?refresh=1" : ""));
+  if (r.job.running) pollAppsJob();
+  const sys = r.system;
+  const head = el("div", {},
+    el("h1", {}, "Applications"),
+    el("p", { class: "sub" }, `${r.apps.length} apps · programs ${fmtBytes(r.totals.size)} · caches ${fmtBytes(r.totals.cache)} · `,
+      `settings & data ${fmtBytes(r.totals.data)} · `,
+      el("button", { class: "link", onclick: () => go("apps", { ...params, refresh: 1 }) }, "Refresh")),
+    el("div", { id: "apps-job", class: "card job", hidden: !r.job.running }),
+    el("div", { class: "grid four", style: { marginBottom: "16px" } },
+      systemTile("Old snap versions", sys.snap_old_size, `${sys.snap_old.length} old revisions`, "snap_old", "Remove old versions",
+        "Snap keeps the previous version of every snap. Removing them frees space; the current versions stay."),
+      systemTile("APT download cache", sys.apt_cache, "downloaded .deb files", "apt_clean", "Clean APT cache",
+        "Deletes downloaded package files in /var/cache/apt. Installed software is not affected."),
+      systemTile("Unused packages", sys.autoremove_size, `${sys.autoremove.length} packages`, "autoremove", "Remove unused packages",
+        `Packages installed as dependencies that nothing needs any more: ${sys.autoremove.map((p) => p.name).join(", ") || "none"}.`)),
+    el("div", { class: "tabs" },
+      [["apps", `Your apps (${r.apps.length})`], ["apt", `APT packages (${fmtNum(r.counts.apt)})`],
+        ["snap", `Snaps (${r.counts.snap})`], ["flatpak", `Flatpak (${r.counts.flatpak})`]].map(([k, l]) =>
+        el("button", { "aria-selected": tab === k ? "true" : "false", onclick: () => go("apps", { tab: k }) }, l))));
+  if (r.job.running) setTimeout(() => renderJobBox(r.job), 0);
+  if (tab !== "apps") return el("div", {}, head, await renderPackages(tab, r.apps));
+
+  const search = el("input", { type: "search", placeholder: "Search apps", value: params.q || "" });
+  const source = el("select", {}, [["", "All sources"], ...Object.entries(SOURCE_LABEL)].map(([v, l]) =>
+    el("option", { value: v, selected: params.source === v }, l)));
+  const sort = el("select", {}, [["total", "Biggest first"], ["opened", "Least recently opened"], ["name", "Name"]].map(([v, l]) =>
+    el("option", { value: v, selected: (params.sort || "total") === v }, l)));
+  const box = el("div");
+  const total = (a) => a.size + a.cache_size + a.data_size;
+  const draw = () => {
+    const q = search.value.trim().toLowerCase();
+    let rows = r.apps.filter((a) => (!source.value || a.source === source.value) &&
+      (!q || `${a.name} ${a.comment} ${a.package}`.toLowerCase().includes(q)));
+    const by = sort.value;
+    rows.sort(by === "name" ? (a, b) => a.name.localeCompare(b.name)
+      : by === "opened" ? (a, b) => (a.last_opened || 0) - (b.last_opened || 0) || total(b) - total(a)
+        : (a, b) => total(b) - total(a));
+    const max = Math.max(1, ...rows.map(total));
+    box.replaceChildren(table([
+      { label: "App", cls: "name", render: (a) => el("div", { class: "app-cell" }, appIcon(a.id, a.has_icon, a.name),
+        el("div", { style: { minWidth: 0 } }, el("div", { class: "app-name", title: a.name }, a.name,
+          a.running ? el("span", { class: "badge good" }, " running") : null),
+          el("details", { class: "app-more" }, el("summary", { class: "muted" }, a.comment || a.package),
+            el("div", { class: "muted" }, `Package: ${a.package}${a.version ? ` · ${a.version}` : ""}`,
+              a.install_dir ? ` · ${a.install_dir}` : ""),
+            [...a.cache.map((c) => ["Cache", c]), ...a.data.map((d) => ["Data", d])].map(([k, d]) =>
+              el("div", { class: "muted" }, `${k}: `, el("button", { class: "link", onclick: () => openFolder(d.path) }, d.path),
+                d.size != null ? ` · ${fmtBytes(d.size)}` : "", d.shared ? " · shared" : "")),
+            a.old_revisions?.length ? el("div", { class: "muted" }, `${a.old_revisions.length} old snap version(s): ${fmtBytes(a.old_revisions.reduce((x, o) => x + o.size, 0))}`) : null))) },
+      { label: "Source", width: "150px", render: (a) => el("span", { class: "badge" }, SOURCE_LABEL[a.source] || a.source) },
+      { label: "Last opened", width: "120px", render: (a) => lastOpened(a, r.usage_known ?? true) },
+      { label: "Program", cls: "num", width: "90px", render: (a) => fmtBytes(a.size) },
+      { label: "Cache", cls: "num", width: "90px", render: (a) => (a.cache_size ? fmtBytes(a.cache_size) : el("span", { class: "muted" }, "–")) },
+      { label: "Data", cls: "num", width: "90px", render: (a) => (a.data_size ? fmtBytes(a.data_size) : el("span", { class: "muted" }, "–")) },
+      { label: "Total", cls: "num", width: "100px", render: (a) => sizeCell(total(a), max) },
+    ], rows, { actionsWidth: "200px", empty: "No apps match.", actions: (a) => [
+      el("button", { class: "btn small", disabled: !a.cache_size, onclick: () => clearCacheModal(a) }, "Clear cache"), " ",
+      el("button", { class: "btn small danger-outline", disabled: !!a.blocked && !a.id.startsWith("manual:"),
+        title: a.blocked || "Uninstall", onclick: () => uninstallModal(a) }, "Uninstall")] }));
+  };
+  search.oninput = draw;
+  source.onchange = draw;
+  sort.onchange = draw;
+  draw();
+  return el("div", {}, head, el("div", { class: "toolbar" }, search, source, sort), el("div", { class: "card" }, box));
+}
+
+async function renderPackages(source, apps) {
+  const { items } = await api(`/api/apps/packages?source=${source}`);
+  const appIds = new Set(apps.map((a) => a.id));
+  const search = el("input", { type: "search", placeholder: `Search ${items.length} packages` });
+  const onlyMine = source === "apt" ? el("input", { type: "checkbox" }) : null;
+  const box = el("div");
+  const info = (p) => source === "apt" ? [p.auto ? el("span", { class: "badge" }, "dependency") : el("span", { class: "badge good" }, "installed by you"), " ", el("span", { class: "muted" }, p.summary)]
+    : source === "snap" ? [p.blocked ? el("span", { class: "badge" }, "system") : null, p.notes?.length ? ` ${p.notes.join(", ")}` : "",
+      p.old?.length ? el("span", { class: "muted" }, ` · ${p.old.length} old version(s) ${fmtBytes(p.old.reduce((a, o) => a + o.size, 0))}`) : ""]
+      : [el("span", { class: "badge" }, p.kind), ` ${p.installation} · ${p.appid}`];
+  const draw = () => {
+    const q = search.value.trim().toLowerCase();
+    const rows = items.filter((p) => (!q || `${p.name} ${p.summary || ""} ${p.appid || ""}`.toLowerCase().includes(q)) &&
+      (!onlyMine || !onlyMine.checked || !p.auto));
+    const max = Math.max(1, ...rows.map((p) => p.size));
+    box.replaceChildren(table([
+      { label: "Package", cls: "name", width: "26%", render: (p) => el("span", { title: p.name }, p.name, appIds.has(p.id) ? el("span", { class: "badge" }, " app") : null) },
+      { label: "Version", width: "150px", cls: "name", render: (p) => el("span", { title: p.version }, p.version) },
+      { label: "About", cls: "name", render: info },
+      { label: "Size", cls: "num", width: "110px", render: (p) => sizeCell(p.size, max) },
+    ], rows.slice(0, 400), { empty: "No packages match.", actions: (p) => el("button", {
+      class: "btn small danger-outline", disabled: !!p.blocked, title: p.blocked || "Remove",
+      onclick: () => uninstallModal({ id: p.id, name: p.name, running: false }) }, "Remove") }),
+    ...(rows.length > 400 ? [el("div", { class: "more muted" }, `Showing 400 of ${fmtNum(rows.length)}; search to narrow down.`)] : []));
+  };
+  search.oninput = draw;
+  if (onlyMine) onlyMine.onchange = draw;
+  draw();
+  return el("div", {}, el("div", { class: "toolbar" }, search,
+    onlyMine ? el("label", {}, onlyMine, " Only packages installed by you") : null), el("div", { class: "card" }, box));
 }
 
 // ---------------------------------------------------------------- Your Files
@@ -949,7 +1184,9 @@ async function renderTrash() {
 async function renderHistory() {
   const h = await api("/api/history");
   const labels = { trash: "Moved to Trash", permanent: "Deleted permanently", restore: "Restored",
-    delete_from_trash: "Deleted from Trash", empty_trash: "Emptied Trash" };
+    delete_from_trash: "Deleted from Trash", empty_trash: "Emptied Trash", uninstall: "Uninstalled",
+    system_apt_clean: "Cleaned APT cache", system_autoremove: "Removed unused packages", system_snap_old: "Removed old snap versions",
+    ollama_rm: "Removed Ollama model" };
   return el("div", {}, el("h1", {}, "History"), el("p", { class: "sub" }, "Everything this app has deleted or restored."),
     el("div", { class: "card" }, table([
       { label: "When", width: "170px", render: (r) => new Date(r.time * 1000).toLocaleString() },
@@ -1024,7 +1261,7 @@ async function renderSettings() {
 
 const OWNER_SCREEN = { model: "models", trash: "trash", venv: "envs", conda_env: "envs", node_modules: "envs", pylib: "libs",
   lang_lib: "libs", toolchain: "toolchains", cache: "caches", build: "caches", logs: "caches", temp: "caches", user: "files" };
-const RENDERERS = { overview: renderOverview, advisor: renderAdvisor, explorer: renderExplorer, files: renderFiles, dups: renderDups, envs: renderEnvs, libs: renderLibs,
+const RENDERERS = { overview: renderOverview, advisor: renderAdvisor, apps: renderApps, explorer: renderExplorer, files: renderFiles, dups: renderDups, envs: renderEnvs, libs: renderLibs,
   toolchains: renderToolchains, models: renderModels, caches: renderCaches, trash: renderTrash, history: renderHistory,
   settings: renderSettings };
 

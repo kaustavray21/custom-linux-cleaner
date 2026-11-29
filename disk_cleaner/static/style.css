@@ -163,3 +163,18 @@ details.group > div { padding: 0 12px 10px; }
 .pathline > span { direction: ltr; unicode-bidi: plaintext; }
 .reason { font-size: 12px; margin-top: 2px; }
 code { background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+
+/* Applications */
+.app-cell { display: flex; gap: 10px; align-items: flex-start; min-width: 0; }
+.app-icon { width: 32px; height: 32px; flex: none; object-fit: contain; border-radius: 6px; }
+.app-icon.placeholder { display: grid; place-items: center; background: var(--surface-2); color: var(--text-secondary); font-weight: 600; }
+.app-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-more summary { cursor: pointer; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-more > div { font-size: 12px; white-space: normal; word-break: break-all; }
+td.name .app-more { white-space: normal; }
+.btn.danger-outline { color: var(--danger); border-color: var(--danger); }
+.btn.danger-outline:disabled { color: var(--text-secondary); border-color: var(--border); }
+.tile.static { cursor: default; }
+.tile.static:hover { border-color: var(--border); }
+.job { margin-bottom: 16px; border-color: var(--accent); }
+.job[hidden] { display: none; }

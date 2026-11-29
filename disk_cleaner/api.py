@@ -807,6 +807,7 @@ class App:
         data = self.apps.get(fresh=q.get("refresh") == "1")
         apps = [public_app(a) for a in data["apps"]]
         return {"apps": apps, "system": data["system"], "collected": data["collected"],
+                "usage_known": data.get("usage_known", False),
                 "counts": {k: len(v) for k, v in data["packages"].items()},
                 "totals": {"size": sum(a["size"] for a in apps), "cache": sum(a["cache_size"] for a in apps),
                            "data": sum(a["data_size"] for a in apps)},
