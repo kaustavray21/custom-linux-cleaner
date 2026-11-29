@@ -40,8 +40,22 @@ class AdvisorTests(unittest.TestCase):
         self.fake.close()
         self.tmp.cleanup()
 
+    def fake_apps(self, store):
+        now = time.time()
+        def app(i, name, opened, **kw):
+            return {"id": f"snap:{name}", "name": name, "source": "snap", "comment": "", "size": 100 * i,
+                    "cache_size": 10, "data_size": 20, "last_opened": opened, "usage_score": 1.0, "running": False,
+                    "blocked": "", "icon_path": None, **kw}
+        return {"usage_known": True, "system": {"apt_cache": 5, "snap_old_size": 7, "autoremove": []}, "apps": [
+            app(5, "oldapp", now - 200 * 86400),
+            app(4, "recent", now - 3 * 86400),
+            app(3, "neverused", None),
+            app(2, "busy", now - 300 * 86400, running=True),
+            app(1, "core", None, blocked="Core system snap"),
+        ]}
+
     def advisor(self):
-        return advisor.Advisor(self.store, home=self.home, client=self.client)
+        return advisor.Advisor(self.store, home=self.home, client=self.client, apps_provider=self.fake_apps)
 
     def brief(self, request_index=0) -> dict:
         text = self.fake.requests[request_index]["body"]["contents"][0]["parts"][0]["text"]
@@ -116,7 +130,7 @@ class AdvisorTests(unittest.TestCase):
 
     def test_folder_review_and_disabled(self):
         self.fake.answer({"summary": "proj", "highlights": [], "suggestions": [], "inspect": []})
-        r = advisor.Advisor(self.store, home=self.home, client=self.client).review(focus=f"{self.home}/proj")
+        r = self.advisor().review(focus=f"{self.home}/proj")
         self.assertEqual(r["kind"], "folder")
         self.assertIn("folder review", self.brief()["mode"])
         self.assertIsNone(advisor.load_report())  # folder reports aren't "the latest daily report"
@@ -124,6 +138,32 @@ class AdvisorTests(unittest.TestCase):
         save_ai_settings({"enabled": False})
         with self.assertRaises(advisor.AdvisorError):
             self.advisor().review()
+
+    def test_app_suggestions_only_for_long_unused_apps(self):
+        self.fake.answer({"summary": "s", "highlights": [], "suggestions": [], "inspect": [], "apps": []})
+        self.advisor().review()
+        b = self.brief()
+        ids = {a["name"]: a["id"] for a in b["applications"]}
+        self.assertNotIn("core", ids)  # protected apps are never offered
+        self.assertEqual(next(a for a in b["applications"] if a["name"] == "neverused")["last_opened_days_ago"],
+                         "never (no record)")
+        self.assertIn("old_snap_versions", b["system_cleanup"])
+        self.fake.answer({"summary": "s", "highlights": [], "suggestions": [], "inspect": [], "apps": [
+            {"id": ids["oldapp"], "action": "remove", "reason": "unused 200 days", "confidence": "high"},
+            {"id": ids["neverused"], "action": "remove", "reason": "never opened", "confidence": "medium"},
+            {"id": ids["recent"], "action": "remove", "reason": "big", "confidence": "low"},
+            {"id": ids["busy"], "action": "remove", "reason": "old", "confidence": "low"},
+            {"id": ids["recent"], "action": "keep", "reason": "dup", "confidence": "low"},
+            {"id": "a99", "action": "remove", "reason": "made up", "confidence": "high"},
+        ]})
+        r = self.advisor().review()
+        got = {(a["name"], a["action"]) for a in r["apps"]}
+        self.assertEqual(got, {("oldapp", "remove"), ("neverused", "remove")})
+        self.assertEqual(r["apps_dropped"], 3)  # used recently, running, invented id
+        advisor.set_keep("app:snap:oldapp", True)
+        self.fake.answer({"summary": "s", "highlights": [], "suggestions": [], "inspect": [], "apps": []})
+        self.advisor().review()
+        self.assertNotIn("oldapp", [a["name"] for a in self.brief(2)["applications"]])
 
     def test_prune_old_reports(self):
         old = os.path.join(advisor.reports_dir(), "20200101-000000-daily.json")

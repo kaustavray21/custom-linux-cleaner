@@ -27,6 +27,8 @@ from .config import ai_dir, ai_settings, api_key
 from .gemini import Gemini, GeminiError, QuotaError
 
 MAX_FOLLOWUPS = 2
+MIN_UNUSED_DAYS = 60  # an app must be unused this long before "remove" is allowed
+MAX_APPS_IN_BRIEF = 60
 MAX_INSPECT = 8
 KEEP_REPORT_DAYS = 30
 
@@ -49,6 +51,16 @@ Your job:
    only use ids from the brief. Omit candidates you have nothing useful to say about.
 4. If you truly need to see inside a few folders before deciding, list their ids
    in "inspect" (max 8). Otherwise return an empty "inspect" list.
+5. Installed applications (ids like "a3") are listed with when they were last
+   opened (from the desktop's usage record), a usage score, and the space their
+   program, cache and data use. In "apps", say which to "remove" and which to
+   "keep" (max 12 entries, the most useful ones):
+   - "remove": not opened for a long time (months, or never opened) and plausibly
+     not needed; prefer big ones. Say how long it has been unused.
+   - "keep": apps that look rarely used but are worth keeping (e.g. the only
+     browser/mail client, drivers/system utilities, tools for active projects),
+     or big apps that are clearly in regular use.
+   Don't suggest removing an app just because it is big.
 Sizes in the brief are exact; don't restate them in reasons unless useful."""
 
 SCHEMA = {
@@ -68,9 +80,24 @@ SCHEMA = {
             "required": ["id", "action", "reason", "confidence", "risk"],
         }},
         "inspect": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "apps": {"type": "ARRAY", "items": {
+            "type": "OBJECT",
+            "properties": {
+                "id": {"type": "STRING"},
+                "action": {"type": "STRING", "enum": ["remove", "keep"]},
+                "reason": {"type": "STRING"},
+                "confidence": {"type": "STRING", "enum": ["high", "medium", "low"]},
+            },
+            "required": ["id", "action", "reason", "confidence"],
+        }},
     },
-    "required": ["summary", "highlights", "suggestions", "inspect"],
+    "required": ["summary", "highlights", "suggestions", "inspect", "apps"],
 }
+
+
+def default_apps_provider(store: Store) -> dict:
+    from ..apps import Apps
+    return Apps(store).collect()
 
 
 class AdvisorError(Exception):
@@ -140,7 +167,8 @@ def notify(report: dict) -> None:
         return
     n = sum(1 for s in report["suggestions"] if s["action"] == "trash")
     title = f"Disk Cleaner: {n} suggestion{'s' if n != 1 else ''}" + (f" · {human(report['trash_bytes'])}" if n else "")
-    body = report["summary"][:300]
+    apps = sum(1 for a in report.get("apps", []) if a["action"] == "remove")
+    body = report["summary"][:300] + (f"\n{apps} app(s) unused for a long time could be removed." if apps else "")
     try:
         subprocess.run(["notify-send", "--app-name=Disk Cleaner", "--icon=drive-harddisk", title, body],
                        timeout=10, capture_output=True)
@@ -168,8 +196,10 @@ class ReviewLock:
 
 # -- the workflow -------------------------------------------------------------------
 class Advisor:
-    def __init__(self, store: Store, home: str | None = None, client: Gemini | None = None):
+    def __init__(self, store: Store, home: str | None = None, client: Gemini | None = None,
+                 apps_provider=default_apps_provider):
         self.store = store
+        self.apps_provider = apps_provider
         self.home = home or os.path.expanduser("~")
         self.settings = ai_settings()
         self.client = client
@@ -210,6 +240,7 @@ class Advisor:
         current = tools.snapshot(self.store)
         grew = [] if focus else tools.growth(tools.load_json(snap_path, {}), current)
         previous = load_report()
+        apps_by_id, apps_brief, system = ({}, [], {}) if focus else self.app_candidates()
         brief = {
             "date": dt.date.today().isoformat(),
             "mode": f"folder review of {col.short(focus)}" if focus else "daily review of the whole system",
@@ -220,6 +251,9 @@ class Advisor:
             "user_marked_keep": [col.short(p) for p in keep_list()][:50],
             "candidates": [col.brief_item(c) for c in candidates],
         }
+        if apps_brief:
+            brief["applications"] = apps_brief
+            brief["system_cleanup"] = system
         contents = [{"role": "user", "parts": [{"text": "Disk report (JSON):\n" + json.dumps(brief, separators=(",", ":"))}]}]
         data, raw = client.generate_json(SYSTEM, contents, SCHEMA)
 
@@ -239,12 +273,67 @@ class Advisor:
                 break
 
         report = self.build_report(kind, focus, data, by_id, grew)
+        report["apps"], report["apps_dropped"] = self.build_app_suggestions(data, apps_by_id)
         report["requests"] = client.requests - start_requests
         tools.save_json(os.path.join(reports_dir(), report["id"] + ".json"), report)
         if not focus:
             tools.save_json(snap_path, current)
         prune_reports()
         return report
+
+    def app_candidates(self) -> tuple[dict, list, dict]:
+        """Installed apps for the brief: ({id: app}, brief items, system clean-up)."""
+        try:
+            data = self.apps_provider(self.store)
+        except Exception as exc:  # apps are a bonus; never fail the review over them
+            self.log.append(f"apps skipped: {exc}")
+            return {}, [], {}
+        now = time.time()
+        keep = set(keep_list())
+        self.usage_known = data.get("usage_known", False)
+        apps = [a for a in data.get("apps", []) if not a.get("blocked") and f"app:{a['id']}" not in keep
+                and a["source"] != "webapp"]
+        apps.sort(key=lambda a: -(a["size"] + a["cache_size"] + a["data_size"]))
+        by_id, brief = {}, []
+        for i, a in enumerate(apps[:MAX_APPS_IN_BRIEF], 1):
+            aid = f"a{i}"
+            by_id[aid] = a
+            days = int((now - a["last_opened"]) // 86400) if a.get("last_opened") else None
+            brief.append({
+                "id": aid, "name": a["name"], "what": a.get("comment", "")[:80], "source": a["source"],
+                "program": human(a["size"]), "cache": human(a["cache_size"]), "data": human(a["data_size"]),
+                "last_opened_days_ago": days if days is not None else ("never (no record)" if self.usage_known else "unknown"),
+                "usage_score": a.get("usage_score"), "running_now": a.get("running", False),
+            })
+        sysc = data.get("system", {})
+        system = {"apt_download_cache": human(sysc.get("apt_cache", 0)),
+                  "old_snap_versions": human(sysc.get("snap_old_size", 0)),
+                  "unused_apt_packages": len(sysc.get("autoremove", []))}
+        return by_id, brief, system
+
+    def build_app_suggestions(self, data: dict, apps_by_id: dict) -> tuple[list, int]:
+        out, dropped, seen = [], 0, set()
+        now = time.time()
+        for s in data.get("apps") or []:
+            aid = str(s.get("id", ""))
+            a = apps_by_id.get(aid)
+            if a is None or aid in seen or s.get("action") not in ("remove", "keep"):
+                dropped += a is None
+                continue
+            seen.add(aid)
+            action = s["action"]
+            if action == "remove":
+                opened = a.get("last_opened")
+                unused_long = (now - opened) / 86400 >= MIN_UNUSED_DAYS if opened else getattr(self, "usage_known", False)
+                if a.get("blocked") or a.get("running") or not unused_long:
+                    dropped += 1  # code, not the model, decides what is "unused for long"
+                    continue
+            out.append({"app_id": a["id"], "name": a["name"], "source": a["source"], "action": action,
+                        "reason": str(s.get("reason", ""))[:400], "confidence": s.get("confidence", "low"),
+                        "size": a["size"], "cache_size": a["cache_size"], "data_size": a["data_size"],
+                        "last_opened": a.get("last_opened"), "has_icon": bool(a.get("icon_path"))})
+        out.sort(key=lambda x: (x["action"] != "remove", -(x["size"] + x["cache_size"] + x["data_size"])))
+        return out, dropped
 
     def inspect(self, item: dict, col: tools.Collector) -> dict:
         path = item["path"]

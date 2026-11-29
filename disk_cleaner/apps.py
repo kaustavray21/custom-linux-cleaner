@@ -612,6 +612,7 @@ class Apps:
             },
             "system": self.system_cleanup(debs, snaps),
             "app_ids": app_by_pkg,
+            "usage_known": os.path.exists(self.env.gnome_state),
             "collected": time.time(),
         }
 

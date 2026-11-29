@@ -135,6 +135,11 @@ def cmd_ai_review(args) -> int:
         print("\n" + report["summary"] + "\n")
         for s in report["suggestions"]:
             print(f"  [{s['action']:6}] {human(s['size']):>9}  {s['path']}\n             {s['reason']}")
+        if report.get("apps"):
+            print("\nApplications:")
+            for a in report["apps"]:
+                total = a["size"] + a["cache_size"] + a["data_size"]
+                print(f"  [{a['action']:6}] {human(total):>9}  {a['name']} ({a['source']})\n             {a['reason']}")
     if args.daily and settings["notify"]:
         advisor.notify(report)
     return 0

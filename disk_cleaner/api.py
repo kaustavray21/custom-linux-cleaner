@@ -789,6 +789,8 @@ class App:
         return {"ok": True}
 
     def ai_keep(self, q, body):
+        if body.get("app_id"):
+            return {"keep": ai_advisor.set_keep("app:" + str(body["app_id"]), bool(body.get("keep", True)))}
         path = body.get("path", "")
         if not path or not os.path.isabs(path):
             raise ApiError(400, "Bad path")
