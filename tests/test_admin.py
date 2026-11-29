@@ -59,6 +59,48 @@ class HelperValidationTests(unittest.TestCase):
                 self.assertTrue(self.refused({"op": "rm_launcher", "path": bad}), bad)
 
 
+class OllamaHelperTests(unittest.TestCase):
+    def test_uninstall_steps_use_fixed_paths(self):
+        with tempfile.TemporaryDirectory() as t:
+            binary, lib, home = os.path.join(t, "ollama"), os.path.join(t, "lib"), os.path.join(t, "share")
+            open(binary, "w").close()
+            os.makedirs(lib)
+            os.makedirs(home)
+            with mock.patch.object(privhelper, "DRY_RUN", True), \
+                    mock.patch.object(privhelper, "OLLAMA_BIN", (binary,)), \
+                    mock.patch.object(privhelper, "OLLAMA_LIB", (lib,)), \
+                    mock.patch.object(privhelper, "OLLAMA_HOME", home), \
+                    mock.patch.object(privhelper, "OLLAMA_SERVICE", os.path.join(t, "none.service")):
+                keep = privhelper.handle({"op": "ollama_uninstall", "remove_models": False, "path": "/etc"})
+                self.assertTrue(keep["ok"], keep)
+                flat = [" ".join(c) for c in keep["cmd"]]
+                self.assertIn("systemctl stop ollama", flat)
+                self.assertIn(f"rm -f -- {binary}", flat)
+                self.assertIn(f"rm -rf -- {lib}", flat)
+                self.assertFalse(any(home in c or "userdel" in c for c in flat))  # models kept
+                self.assertFalse(any("/etc" in c for c in flat))  # request paths are ignored
+                full = privhelper.handle({"op": "ollama_uninstall", "remove_models": True})
+                flat = [" ".join(c) for c in full["cmd"]]
+                self.assertIn(f"rm -rf -- {home}", flat)
+                self.assertIn("userdel ollama", flat)
+            with mock.patch.object(privhelper, "OLLAMA_BIN", (os.path.join(t, "missing"),)):
+                self.assertFalse(privhelper.handle({"op": "ollama_uninstall"})["ok"])
+
+    def test_soft_failures_dont_abort(self):
+        calls = []
+
+        def fake_run(cmd, timeout=1800):
+            calls.append(cmd)
+            return (1, "", "not loaded") if cmd[:2] == ["systemctl", "stop"] else (0, "", "")
+        with mock.patch.object(privhelper, "run", fake_run), \
+                mock.patch.object(privhelper, "op_ollama_uninstall",
+                                  lambda req: [["systemctl", "stop", "ollama"], ["rm", "-f", "--", "/x"]]), \
+                mock.patch.dict(privhelper.OPS, {"ollama_uninstall": lambda req: [["systemctl", "stop", "ollama"], ["rm", "-f", "--", "/x"]]}):
+            r = privhelper.handle({"op": "ollama_uninstall"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(calls), 2)
+
+
 class SessionTests(unittest.TestCase):
     def test_one_start_for_many_requests_then_stop(self):
         s = admin.AdminSession(command=helper_cmd())

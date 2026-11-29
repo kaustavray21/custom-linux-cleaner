@@ -93,7 +93,8 @@ class AppsTests(unittest.TestCase):
         write(os.path.join(snaps_dir, "spotify_97.snap"), 4000)
         self.env = apps.Env(home=self.home, desktop_dirs=[(sysd, "system"), (snapd, "snap"), (userd, "user")],
                             snaps_dir=snaps_dir, apt_cache=os.path.join(t, "nope"), gnome_state=state,
-                            icon_dirs=[icons], pixmaps=os.path.join(t, "pix"), proc=os.path.join(t, "proc"))
+                            icon_dirs=[icons], pixmaps=os.path.join(t, "pix"), proc=os.path.join(t, "proc"),
+                            ollama_bin=(os.path.join(t, "no-ollama"),), ollama_lib=(), ollama_service=os.path.join(t, "none"))
         self.run = FakeRun(t)
         self.apps = apps.Apps(None, self.env, self.run)
 
@@ -204,6 +205,38 @@ class AppsTests(unittest.TestCase):
         self.assertEqual(apps.exec_command("env FOO=1 /opt/x/run %U"), "/opt/x/run")
         self.assertEqual(apps.parse_dpkg_owners("a, b: /p\ndiversion by x from: /q\n"), {"/p": "a"})
         self.assertEqual(apps.parse_apt_sim("Purg a [1]\nRemv b [2]\nPurg a [1]\nInst c\n"), ["a", "b"])
+
+    def test_ollama_script_install_detected_and_planned(self):
+        t = self.tmp.name
+        binary = write(os.path.join(t, "bin", "ollama"), 1000)
+        os.makedirs(os.path.join(t, "lib", "ollama"))
+        write(os.path.join(self.home, ".ollama", "history"), 10)
+        self.env.ollama_bin = (binary,)
+        self.env.ollama_lib = (os.path.join(t, "lib", "ollama"),)
+        base_run = self.run
+
+        def run(args, timeout=120):
+            if args[:2] == ["dpkg-query", "-S"] and args[2:] == [binary]:
+                return 1, "", "no path found"
+            if args[:2] == ["systemctl", "is-active"]:
+                return 0, "active\n", ""
+            if args[:2] == ["ollama", "list"]:
+                return 0, "NAME ID SIZE MODIFIED\nllama3:8b abc 4.7 GB 2 days ago\nx:cloud def - 1 day ago\n", ""
+            return base_run(args, timeout)
+        r = apps.Apps(None, self.env, run).collect()
+        o = next(a for a in r["apps"] if a["id"] == "script:ollama")
+        self.assertTrue(o["running"] and o["service"])
+        self.assertEqual(o["models_size"], 4_700_000_000)
+        self.assertIn(os.path.join(self.home, ".ollama"), [d["path"] for d in o["data"]])
+        p = apps.plan_uninstall(o, True, run=run, home=self.home)
+        self.assertEqual(p["root_ops"], [{"op": "ollama_uninstall", "remove_models": True}])
+        self.assertEqual(p["trash_paths"], [os.path.join(self.home, ".ollama")])
+
+    def test_owner_hint(self):
+        self.assertIn("Ollama", apps.owner_hint("/usr/share/ollama/.ollama/models"))
+        self.assertIn("/opt/Thing", apps.owner_hint("/opt/Thing/lib/x.so", run=lambda a, timeout=0: (1, "", "")))
+        self.assertIn("package gimp", apps.owner_hint("/usr/share/gimp", run=lambda a, timeout=0: (0, "gimp: /usr/share/gimp\n", "")))
+        self.assertEqual(apps.owner_hint("/srv/data", run=lambda a, timeout=0: (1, "", "")), "")
 
     def test_root_owned_manual_install_uses_password_prompt(self):
         item = {"id": "manual:/opt/SomeApp", "name": "SomeApp", "source": "manual", "install_dir": "/opt/SomeApp",

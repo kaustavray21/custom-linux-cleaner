@@ -68,6 +68,14 @@ ICON_THEMES = ("hicolor", "Yaru", "Adwaita", "breeze", "Papirus")
 ICON_EXTS = (".svg", ".png")
 
 
+# Software installed by an upstream install script (not apt/snap/Flatpak). Paths are fixed;
+# privhelper.py has its own copy and only removes these.
+OLLAMA_BIN = ("/usr/local/bin/ollama", "/usr/bin/ollama")
+OLLAMA_LIB = ("/usr/local/lib/ollama", "/usr/lib/ollama")
+OLLAMA_HOME = "/usr/share/ollama"
+OLLAMA_SERVICE = "/etc/systemd/system/ollama.service"
+
+
 @dataclass
 class Env:
     """Filesystem locations (overridable in tests)."""
@@ -87,6 +95,9 @@ class Env:
         "/var/lib/flatpak/exports/share/icons", "/usr/local/share/icons", "/usr/share/icons"])
     pixmaps: str = "/usr/share/pixmaps"
     proc: str = "/proc"
+    ollama_bin: tuple = OLLAMA_BIN
+    ollama_lib: tuple = OLLAMA_LIB
+    ollama_service: str = OLLAMA_SERVICE
 
 
 def default_run(args: list[str], timeout: float = 120) -> tuple[int, str, str]:
@@ -342,6 +353,8 @@ class Apps:
             app["desktop_ids"] = [e["desktop_id"]]
             app["icon_path"] = self.icon_path(e["Icon"])
             apps[app["id"]] = app
+        for app in self.script_apps():
+            apps.setdefault(app["id"], app)
         exes, flatpak_running = self._running()
         claims: dict[str, int] = {}
         for app in apps.values():
@@ -451,7 +464,36 @@ class Apps:
             flat = {line.strip() for line in out.splitlines() if line.strip()}
         return exes, flat
 
+    def script_apps(self) -> list[dict]:
+        """Software installed by an install script, e.g. Ollama's curl | sh installer."""
+        out = []
+        binary = next((b for b in self.env.ollama_bin if os.path.isfile(b) and not os.path.islink(b)), None)
+        if binary:
+            _, owner, _ = self.run(["dpkg-query", "-S", binary])
+            if not parse_dpkg_owners(owner):
+                lib = next((d for d in self.env.ollama_lib if os.path.isdir(d) and not os.path.islink(d)), "")
+                size = self._file_size(binary) + (self._dir_size(lib) if lib else 0)
+                rc, active, _ = self.run(["systemctl", "is-active", "ollama"])
+                models_size = 0
+                rc2, listing, _ = self.run(["ollama", "list"])
+                if rc2 == 0:
+                    for line in listing.splitlines()[1:]:
+                        parts = line.split()
+                        if len(parts) >= 4 and re.match(r"^[\d.]+$", parts[2]):
+                            models_size += parse_human_size(parts[2] + " " + parts[3])
+                out.append({
+                    "id": "script:ollama", "name": "Ollama", "source": "script", "package": "ollama",
+                    "comment": "Runs AI models locally (background service, installed with Ollama's install script)",
+                    "exec": binary, "wmclass": "", "install_dir": lib, "size": size, "version": "", "blocked": "",
+                    "service": True, "service_active": active.strip() == "active",
+                    "models_size": models_size, "has_service_file": os.path.exists(self.env.ollama_service),
+                    "desktop_files": [], "desktop_ids": [], "icon_path": None,
+                })
+        return out
+
     def _is_running(self, app: dict, exes: set[str], flat: set[str]) -> bool:
+        if app.get("service"):
+            return app.get("service_active", False)
         if app["source"] == "snap":
             return any(e.startswith(f"/snap/{app['package']}/") for e in exes)
         if app["source"] == "flatpak":
@@ -550,6 +592,7 @@ class Apps:
                     if any(c["path"].startswith(d["path"] + "/") for d in app["data"]))
         app["cache_size"] = cache_total
         app["data_size"] = max(0, sum(d["size"] or 0 for d in app["data"]) - inner)
+        app["data_size"] += app.get("models_size", 0)
         app["last_activity"] = max((x["newest"] or 0 for x in app["cache"] + app["data"]), default=0) or None
 
     # -- icons ---------------------------------------------------------------------------------
@@ -620,6 +663,30 @@ class Apps:
             "usage_known": os.path.exists(self.env.gnome_state),
             "collected": time.time(),
         }
+
+
+def owner_hint(path: str, run=default_run) -> str:
+    """Which installed software a (root-owned) path belongs to, as advice for the user."""
+    real = os.path.realpath(path)
+
+    def under(roots):
+        return any(real == r or real.startswith(r + "/") for r in roots)
+
+    if under(OLLAMA_BIN + OLLAMA_LIB + (OLLAMA_HOME, OLLAMA_SERVICE)):
+        return "It belongs to Ollama. Uninstall Ollama from Applications instead."
+    if under(("/snap", "/var/lib/snapd")):
+        return "It belongs to a snap. Remove the snap (or its old versions) from Applications."
+    m = re.match(r"^/opt/[^/]+", real)
+    if m:
+        return f"It is part of the app in {m.group(0)}. Uninstall that app from Applications."
+    if under(("/var/cache/apt",)):
+        return "Use \"Clean APT cache\" in Applications."
+    rc, out, _ = run(["dpkg-query", "-S", real])
+    owners = parse_dpkg_owners(out) if rc == 0 else {}
+    pkg = owners.get(real) or next(iter(owners.values()), "")
+    if pkg:
+        return f"It belongs to the package {pkg}. Remove that package from Applications → APT packages."
+    return ""
 
 
 # -- plans: what an action will do, before doing it -----------------------------------------------
@@ -714,6 +781,16 @@ def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: di
                 raise PlanError(f"{d} needs administrator rights to remove; remove it by hand.")
         else:
             warnings.append("Only the launcher is removed; its program files stay where they are.")
+    elif source == "script":
+        if item["id"] != "script:ollama":
+            raise PlanError("Unknown kind of app.")
+        packages = ["Ollama program and GPU libraries", "ollama background service"]
+        if remove_data:
+            packages.append("downloaded models in /usr/share/ollama and the 'ollama' system user")
+        else:
+            warnings.append("Downloaded models in /usr/share/ollama are kept (tick the box to delete them too).")
+        root_ops.append({"op": "ollama_uninstall", "remove_models": remove_data})
+        data = [d for d in data if d["path"].startswith(home.rstrip("/") + "/")]
     elif source != "webapp":
         raise PlanError("Unknown kind of app.")
 

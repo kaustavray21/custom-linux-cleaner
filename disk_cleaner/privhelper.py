@@ -149,11 +149,47 @@ def op_rm_launcher(req):
     return ["rm", "-f", "--", path]
 
 
+OLLAMA_BIN = ("/usr/local/bin/ollama", "/usr/bin/ollama")
+OLLAMA_LIB = ("/usr/local/lib/ollama", "/usr/lib/ollama")
+OLLAMA_HOME = "/usr/share/ollama"
+OLLAMA_SERVICE = "/etc/systemd/system/ollama.service"
+
+
+def not_from_package(path):
+    """True if no apt package owns the path (only then may we delete it)."""
+    if DRY_RUN:
+        return True
+    res = subprocess.run(["dpkg-query", "-S", path], capture_output=True, text=True, env=ENV, stdin=subprocess.DEVNULL)
+    return res.returncode != 0
+
+
+def op_ollama_uninstall(req):
+    """Ollama installed by its install script: fixed locations only (see ollama.com docs on uninstalling)."""
+    binaries = [b for b in OLLAMA_BIN if os.path.isfile(b) and not os.path.islink(b) and not_from_package(b)]
+    if not binaries:
+        raise Refused("no script-installed Ollama found")
+    steps = [["systemctl", "stop", "ollama"], ["systemctl", "disable", "ollama"]]
+    if os.path.isfile(OLLAMA_SERVICE):
+        steps.append(["rm", "-f", "--", OLLAMA_SERVICE])
+    steps.append(["systemctl", "daemon-reload"])
+    steps += [["rm", "-f", "--", b] for b in binaries]
+    steps += [["rm", "-rf", "--", d] for d in OLLAMA_LIB
+              if os.path.isdir(d) and not os.path.islink(d) and not_from_package(d)]
+    if req.get("remove_models"):
+        if os.path.isdir(OLLAMA_HOME) and not os.path.islink(OLLAMA_HOME):
+            steps.append(["rm", "-rf", "--", OLLAMA_HOME])
+        steps += [["userdel", "ollama"], ["groupdel", "ollama"]]
+    return steps
+
+
 OPS = {
     "apt_remove": op_apt_remove, "apt_autoremove": op_apt_autoremove, "apt_clean": op_apt_clean,
     "snap_remove": op_snap_remove, "flatpak_uninstall": op_flatpak_uninstall,
-    "rm_opt_dir": op_rm_opt_dir, "rm_launcher": op_rm_launcher,
+    "rm_opt_dir": op_rm_opt_dir, "rm_launcher": op_rm_launcher, "ollama_uninstall": op_ollama_uninstall,
 }
+# Steps of multi-step operations that may fail without failing the whole operation
+# (e.g. the service is already stopped, or the user/group no longer exists).
+SOFT_FAIL = {("systemctl", "stop"), ("systemctl", "disable"), ("userdel",), ("groupdel",)}
 
 
 def handle(req):
@@ -164,6 +200,16 @@ def handle(req):
         cmd = fn(req)
     except Refused as exc:
         return {"ok": False, "error": f"Refused: {exc}"}
+    if cmd and isinstance(cmd[0], list):  # several steps
+        outs = []
+        for step in cmd:
+            rc, out, err = run(step)
+            outs.append(out)
+            soft = tuple(step[:2]) in SOFT_FAIL or tuple(step[:1]) in SOFT_FAIL
+            if rc != 0 and not soft:
+                return {"ok": False, "rc": rc, "cmd": cmd, "out": "\n".join(outs)[-4000:],
+                        "error": f"{' '.join(step)}: {(err or out).strip()[-400:]}"}
+        return {"ok": True, "rc": 0, "cmd": cmd, "out": "\n".join(outs)[-4000:], "error": ""}
     rc, out, err = run(cmd)
     return {"ok": rc == 0, "rc": rc, "cmd": cmd, "out": out[-4000:], "error": "" if rc == 0 else (err or out).strip()[-500:]}
 

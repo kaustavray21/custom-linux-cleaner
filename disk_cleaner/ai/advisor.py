@@ -305,7 +305,9 @@ class Advisor:
             brief.append({
                 "id": aid, "name": a["name"], "what": a.get("comment", "")[:80], "source": a["source"],
                 "program": human(a["size"]), "cache": human(a["cache_size"]), "data": human(a["data_size"]),
-                "last_opened_days_ago": days if days is not None else ("never (no record)" if self.usage_known else "unknown"),
+                "last_opened_days_ago": ("background service: not opened from the desktop, usage unknown" if a.get("service")
+                                         else days if days is not None
+                                         else ("never (no record)" if self.usage_known else "unknown")),
                 "files_last_changed_days_ago": int((now - a["last_activity"]) // 86400) if a.get("last_activity") else None,
                 "usage_score": a.get("usage_score"), "running_now": a.get("running", False),
             })
@@ -329,7 +331,7 @@ class Advisor:
             if action == "remove":
                 opened = a.get("last_opened")
                 unused_long = (now - opened) / 86400 >= MIN_UNUSED_DAYS if opened else getattr(self, "usage_known", False)
-                if a.get("blocked") or a.get("running") or not unused_long:
+                if a.get("blocked") or a.get("running") or a.get("service") or not unused_long:
                     dropped += 1  # code, not the model, decides what is "unused for long"
                     continue
             out.append({"app_id": a["id"], "name": a["name"], "source": a["source"], "action": action,
