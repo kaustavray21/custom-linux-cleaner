@@ -627,18 +627,21 @@ class PlanError(Exception):
     pass
 
 
-def _which(cmd: str) -> str:
-    return shutil.which(cmd) or f"/usr/bin/{cmd}"
+ROOT_LAUNCHER_DIRS = ("/usr/share/applications", "/usr/local/share/applications")
 
 
 def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: dict | None = None,
                    home: str = HOME) -> dict:
-    """item: an application or package record from ``Apps.collect``."""
+    """item: an application or package record from ``Apps.collect``.
+
+    ``root_ops`` are requests for the administrator helper (privhelper.py), which
+    re-validates each one; ``user_cmds`` run as you; ``trash_paths`` go to Trash.
+    """
     launcher_only = item["source"] == "manual" and not item.get("install_dir") and item["id"].startswith("manual:")
     if item.get("blocked") and not launcher_only:
         raise PlanError(f"{item['name']} can't be removed here: {item['blocked']}.")
     source = item["source"]
-    root_cmds: list[list[str]] = []
+    root_ops: list[dict] = []
     user_cmds: list[list[str]] = []
     trash_paths: list[str] = []
     warnings: list[str] = []
@@ -666,19 +669,16 @@ def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: di
             raise PlanError(f"Removing {package} would remove {len(packages)} packages. Not allowed here.")
         if len(packages) > 1:
             warnings.append(f"apt will also remove {len(packages) - 1} package(s) that depend on it.")
-        root_cmds.append(["env", "DEBIAN_FRONTEND=noninteractive", _which("apt-get"),
-                          "purge" if remove_data else "remove", "-y", package])
+        root_ops.append({"op": "apt_remove", "pkg": package, "purge": remove_data})
     elif source == "snap":
         if not SNAP_RE.match(package):
             raise PlanError("Bad snap name.")
         packages = [package]
-        cmd = [_which("snap"), "remove", package]
         if remove_data:
-            cmd.append("--purge")
             data = [d for d in data if not d["path"].startswith(os.path.join(home, "snap", package))]
         else:
             warnings.append("snap keeps a backup of this app's data for 31 days (in /var/lib/snapd/snapshots).")
-        root_cmds.append(cmd)
+        root_ops.append({"op": "snap_remove", "name": package, "purge": remove_data})
     elif source == "flatpak":
         appid, inst = item.get("package") or item.get("appid"), item.get("installation")
         if not FLATPAK_RE.match(appid or "") or inst not in ("user", "system"):
@@ -687,11 +687,13 @@ def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: di
         if item.get("kind") == "runtime" and not re.match(r"^[A-Za-z0-9_.\-]+$", item.get("branch", "")):
             raise PlanError("Bad Flatpak branch.")
         packages = [ref]
-        cmd = [_which("flatpak"), "uninstall", "-y", "--noninteractive", f"--{inst}", ref]
         if remove_data:
-            cmd.append("--delete-data")
             data = [d for d in data if not d["path"].startswith(os.path.join(home, ".var", "app", appid))]
-        user_cmds.append(cmd)  # Flatpak asks for a password itself for system installs
+        if inst == "system":
+            root_ops.append({"op": "flatpak_uninstall", "ref": ref, "delete_data": remove_data})
+        else:
+            user_cmds.append(["flatpak", "uninstall", "-y", "--noninteractive", "--user", ref]
+                             + (["--delete-data"] if remove_data else []))
     elif source == "manual":
         d = item.get("install_dir", "")
         if d:
@@ -706,8 +708,10 @@ def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: di
             packages = [d]
             if os.access(os.path.dirname(d), os.W_OK) and os.access(d, os.W_OK):
                 trash_paths.append(d)
+            elif os.path.dirname(d) == "/opt":
+                root_ops.append({"op": "rm_opt_dir", "path": d})
             else:
-                root_cmds.append([_which("rm"), "-rf", "--", d])
+                raise PlanError(f"{d} needs administrator rights to remove; remove it by hand.")
         else:
             warnings.append("Only the launcher is removed; its program files stay where they are.")
     elif source != "webapp":
@@ -718,8 +722,10 @@ def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: di
         for f in item.get("desktop_files", []):
             if os.access(os.path.dirname(f), os.W_OK):
                 trash_paths.append(f)
+            elif os.path.dirname(f) in ROOT_LAUNCHER_DIRS:
+                root_ops.append({"op": "rm_launcher", "path": f})
             else:
-                root_cmds.append([_which("rm"), "-f", "--", f])
+                warnings.append(f"The launcher {f} can't be removed here.")
     if remove_data:
         trash_paths += [d["path"] for d in data]
         if shared:
@@ -727,8 +733,8 @@ def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: di
     total_data = sum(d["size"] or 0 for d in data) if remove_data else 0
     return {
         "id": item["id"], "name": item["name"], "source": source, "packages": packages,
-        "root_cmds": root_cmds, "user_cmds": user_cmds, "trash_paths": trash_paths,
-        "warnings": warnings, "needs_admin": bool(root_cmds), "data_bytes": total_data,
+        "root_ops": root_ops, "user_cmds": user_cmds, "trash_paths": trash_paths,
+        "warnings": warnings, "needs_admin": bool(root_ops), "data_bytes": total_data,
         "size": item.get("size", 0) + total_data,
         "confirm": len(packages) > 1 or bool(warnings and source == "apt"),
     }
@@ -736,7 +742,7 @@ def plan_uninstall(item: dict, remove_data: bool, run=default_run, apps_debs: di
 
 def plan_system(action: str, system: dict, run=default_run) -> dict:
     if action == "apt_clean":
-        cmds = [[_which("apt-get"), "clean"]]
+        ops = [{"op": "apt_clean"}]
         what, size = ["downloaded package files in /var/cache/apt"], system.get("apt_cache", 0)
     elif action == "autoremove":
         rc, out, _ = run(["apt-get", "-s", "autoremove"])
@@ -746,45 +752,54 @@ def plan_system(action: str, system: dict, run=default_run) -> dict:
         bad = [p for p in pkgs if p.split(":")[0] in PROTECTED_DEBS]
         if bad:
             raise PlanError(f"autoremove would remove system packages ({', '.join(bad[:5])}); not doing it.")
-        cmds = [["env", "DEBIAN_FRONTEND=noninteractive", _which("apt-get"), "autoremove", "-y"]]
+        ops = [{"op": "apt_autoremove"}]
         what, size = pkgs, system.get("autoremove_size", 0)
     elif action == "snap_old":
         old = system.get("snap_old", [])
         if not old:
             raise PlanError("No old snap versions.")
-        cmds = []
+        ops = []
         for o in old:
             if not SNAP_RE.match(o["name"]) or not REV_RE.match(str(o["rev"])):
                 raise PlanError("Bad snap revision.")
-            cmds.append([_which("snap"), "remove", o["name"], f"--revision={o['rev']}"])
+            ops.append({"op": "snap_remove", "name": o["name"], "revision": str(o["rev"])})
         what, size = [f"{o['name']} (revision {o['rev']})" for o in old], system.get("snap_old_size", 0)
     else:
         raise PlanError("Unknown action.")
-    return {"id": f"system:{action}", "name": action, "source": "system", "packages": what, "root_cmds": cmds,
+    return {"id": f"system:{action}", "name": action, "source": "system", "packages": what, "root_ops": ops,
             "user_cmds": [], "trash_paths": [], "warnings": [], "needs_admin": True, "size": size, "confirm": False}
 
 
-def execute(plan: dict, run=default_run, log=lambda line: None) -> dict:
-    """Run a plan. Root commands go through one pkexec prompt."""
-    output = []
-    if plan["root_cmds"]:
-        script = " && ".join(" ".join(shlex.quote(a) for a in cmd) for cmd in plan["root_cmds"])
-        log("Waiting for your password…")
-        rc, out, err = run(["pkexec", "/bin/sh", "-c", script], timeout=1800)
-        output.append(out + err)
-        if rc == 126 and "dismissed" in err.lower():
-            return {"ok": False, "error": "Cancelled: the password dialog was closed.", "output": output}
-        if rc == 127 and ("not authorized" in err.lower() or "pkexec" in err.lower()):
-            return {"ok": False, "error": "Not authorized (wrong password or no permission).", "output": output}
-        if rc != 0:
-            return {"ok": False, "error": (err or out).strip()[-500:] or f"failed ({rc})", "output": output}
+def execute(plan: dict, admin=None, run=default_run, log=lambda line: None) -> dict:
+    """Run a plan. Root steps go to the session's administrator helper, so the
+    password is only asked the first time in an app session."""
+    from .admin import AdminError
+    output, failed = [], []
+    if plan["root_ops"]:
+        if admin is None:
+            return {"ok": False, "error": "No administrator session.", "output": output}
+        log("Removing…" if admin.active else "Waiting for your password…")
+        for i, op in enumerate(plan["root_ops"], 1):
+            if len(plan["root_ops"]) > 1:
+                log(f"Step {i} of {len(plan['root_ops'])}…")
+            try:
+                reply = admin.request(op)
+            except AdminError as exc:
+                return {"ok": False, "error": str(exc), "output": output}
+            output.append(reply.get("out", ""))
+            if not reply.get("ok"):
+                failed.append(reply.get("error") or "failed")
+                if plan["source"] != "system":  # an uninstall stops at the first failed step
+                    return {"ok": False, "error": failed[0], "output": output}
+        if failed and len(failed) == len(plan["root_ops"]):
+            return {"ok": False, "error": failed[0], "output": output}
     for cmd in plan["user_cmds"]:
         log("Removing…")
         rc, out, err = run(cmd, timeout=1800)
         output.append(out + err)
         if rc != 0:
             return {"ok": False, "error": (err or out).strip()[-500:] or f"failed ({rc})", "output": output}
-    moved, errors = [], []
+    moved, errors = [], list(failed)
     for p in plan["trash_paths"]:
         if not os.path.lexists(p):
             continue

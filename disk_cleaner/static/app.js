@@ -614,7 +614,7 @@ function renderJobBox(job) {
   if (!box) return;
   box.hidden = !job.running;
   box.replaceChildren(el("strong", {}, `${job.name}: `), job.status || "Working…",
-    el("div", { class: "muted" }, "If a password dialog is open, enter your password there."));
+    el("div", { class: "muted" }, "If a password dialog is open, enter your password there (only once per session)."));
 }
 async function runAppsAction(id, removeData, confirmText) {
   await api("/api/apps/run", { id, remove_data: removeData, confirm: confirmText || "" });
@@ -649,7 +649,8 @@ function uninstallModal(app) {
       removeData && plan.trash_paths.length ? el("ul", { class: "muted" }, plan.trash_paths.map((p) => el("li", {}, p))) : null,
       plan.warnings.map((w) => el("div", { class: "notice" }, w)),
       app.running ? el("div", { class: "notice" }, `${app.name} is running. Close it first.`) : null,
-      plan.needs_admin ? el("div", { class: "muted" }, "You'll be asked for your password.") : null,
+      plan.needs_password ? el("div", { class: "muted" }, "You'll be asked for your password once; no more passwords until you close the app.")
+        : plan.needs_admin ? el("div", { class: "muted" }, "🔓 No password needed: admin actions are unlocked for this session.") : null,
       input);
     go_.disabled = false;
     if (input) input.focus();
@@ -685,13 +686,39 @@ function clearCacheModal(app) {
       } }, "Clear cache")));
 }
 
-function systemTile(label, value, sub, action, button, hint) {
+function adminBadgeSimple(admin) {
+  return admin.active ? `🔓 Unlocked ${fmtAge(admin.since)}; locks when you close the app` : admin.unlocking ? "Waiting for your password…" : "🔒 Locked";
+}
+function adminNote(admin) {
+  return admin?.active ? "🔓 No password needed: admin actions are unlocked for this session."
+    : "You'll be asked for your password once; no more passwords until you close the app.";
+}
+function adminBadge(admin) {
+  const poll = () => setTimeout(async () => {
+    const st = await api("/api/admin").catch(() => null);
+    if (st && st.unlocking) return poll();
+    if (state.screen === "apps") render();
+  }, 1000);
+  if (admin.unlocking) { poll(); return el("span", { class: "badge" }, "Waiting for your password…"); }
+  if (admin.active) {
+    return el("span", { class: "admin-badge on", title: `Unlocked ${fmtAge(admin.since)}` }, "🔓 Admin unlocked for this session ",
+      el("button", { class: "link", onclick: async () => {
+        try { await api("/api/admin/lock", {}); toast("Locked: the next admin action will ask for your password"); render(); }
+        catch (e) { toast(e.message); }
+      } }, "Lock"));
+  }
+  return el("span", { class: "admin-badge" }, "🔒 Admin actions locked ",
+    el("button", { class: "link", onclick: async () => { await api("/api/admin/unlock", {}); render(); } }, "Unlock"),
+    admin.error ? el("span", { class: "muted" }, ` · ${admin.error}`) : null);
+}
+
+function systemTile(label, value, sub, action, button, hint, admin) {
   return el("div", { class: "card tile static", title: hint },
     el("span", { class: "value" }, fmtBytes(value)), el("span", { class: "label" }, label),
     sub ? el("span", { class: "label" }, sub) : null,
     el("div", {}, el("button", { class: "btn small", disabled: !value, onclick: () => {
       const close = modal(el("h2", {}, `${button}?`), el("div", {}, hint),
-        el("div", { class: "muted" }, "You'll be asked for your password."),
+        el("div", { class: "muted" }, adminNote(admin)),
         el("div", { class: "buttons" }, el("button", { class: "btn", onclick: () => close() }, "Cancel"),
           el("button", { class: "btn primary", onclick: async () => {
             close();
@@ -709,15 +736,15 @@ async function renderApps(params) {
     el("h1", {}, "Applications"),
     el("p", { class: "sub" }, `${r.apps.length} apps · programs ${fmtBytes(r.totals.size)} · caches ${fmtBytes(r.totals.cache)} · `,
       `settings & data ${fmtBytes(r.totals.data)} · `,
-      el("button", { class: "link", onclick: () => go("apps", { ...params, refresh: 1 }) }, "Refresh")),
+      el("button", { class: "link", onclick: () => go("apps", { ...params, refresh: 1 }) }, "Refresh"), " · ", adminBadge(r.admin)),
     el("div", { id: "apps-job", class: "card job", hidden: !r.job.running }),
     el("div", { class: "grid four", style: { marginBottom: "16px" } },
       systemTile("Old snap versions", sys.snap_old_size, `${sys.snap_old.length} old revisions`, "snap_old", "Remove old versions",
-        "Snap keeps the previous version of every snap. Removing them frees space; the current versions stay."),
+        "Snap keeps the previous version of every snap. Removing them frees space; the current versions stay.", r.admin),
       systemTile("APT download cache", sys.apt_cache, "downloaded .deb files", "apt_clean", "Clean APT cache",
-        "Deletes downloaded package files in /var/cache/apt. Installed software is not affected."),
+        "Deletes downloaded package files in /var/cache/apt. Installed software is not affected.", r.admin),
       systemTile("Unused packages", sys.autoremove_size, `${sys.autoremove.length} packages`, "autoremove", "Remove unused packages",
-        `Packages installed as dependencies that nothing needs any more: ${sys.autoremove.map((p) => p.name).join(", ") || "none"}.`)),
+        `Packages installed as dependencies that nothing needs any more: ${sys.autoremove.map((p) => p.name).join(", ") || "none"}.`, r.admin)),
     el("div", { class: "tabs" },
       [["apps", `Your apps (${r.apps.length})`], ["apt", `APT packages (${fmtNum(r.counts.apt)})`],
         ["snap", `Snaps (${r.counts.snap})`], ["flatpak", `Flatpak (${r.counts.flatpak})`]].map(([k, l]) =>
@@ -1200,6 +1227,7 @@ async function renderHistory() {
 async function renderSettings() {
   const { settings: st, service: svc } = await api("/api/settings");
   const ai = await api("/api/ai/status");
+  const adminSt = await api("/api/admin");
   const aiOn = el("input", { type: "checkbox", checked: ai.settings.enabled });
   const aiDaily = el("input", { type: "checkbox", checked: ai.settings.auto_review });
   const aiNotify = el("input", { type: "checkbox", checked: ai.settings.notify });
@@ -1208,6 +1236,7 @@ async function renderSettings() {
   const auto = el("input", { type: "checkbox", id: "auto", checked: st.auto_scan });
   const hours = el("select", { id: "hours" }, [6, 12, 24, 48, 72, 168].map((h) =>
     el("option", { value: h, selected: st.interval_hours === h }, h < 48 ? `Every ${h} hours` : `Every ${h / 24} days`)));
+  const adminStart = el("input", { type: "checkbox", checked: st.admin_at_start !== false });
   const dup = el("select", { id: "dup" }, [[1024, "1 KB"], [100 * 1024, "100 KB"], [1024 ** 2, "1 MB"], [10 * 1024 ** 2, "10 MB"]]
     .map(([v, l]) => el("option", { value: v, selected: st.dup_min_size === v }, l)));
   const excl = el("textarea", { rows: 4, style: { width: "100%", padding: "8px", borderRadius: "8px", border: "1px solid var(--border)", background: "var(--surface-2)" },
@@ -1215,7 +1244,7 @@ async function renderSettings() {
   const save = async (extra = {}) => {
     try {
       await api("/api/settings", { auto_scan: auto.checked, interval_hours: +hours.value, dup_min_size: +dup.value,
-        exclude: excl.value.split("\n"), ...extra });
+        exclude: excl.value.split("\n"), admin_at_start: adminStart.checked, ...extra });
       await api("/api/ai/settings", { enabled: aiOn.checked, auto_review: aiDaily.checked, notify: aiNotify.checked,
         model: aiModel.value, daily_cap: +aiCap.value });
       toast("Settings saved");
@@ -1247,6 +1276,11 @@ async function renderSettings() {
       row("Scanned folders", el("div", {}, (st.roots || ["/"]).join(", "), el("div", { class: "muted" }, "The whole system; virtual filesystems are skipped.")) ),
       row("Folders to skip", excl, "e.g. a backup drive you never want to clean"),
       row("Smallest file checked for duplicates", dup)),
+    el("div", { class: "card", style: { marginBottom: "16px" } },
+      el("h2", {}, "Administrator password"),
+      row("Unlock when the app opens", el("label", {}, adminStart, " Ask for the password once when Disk Cleaner opens"),
+        "Uninstalling apps and system clean-up then need no password until you close the window. Off: asked at the first such action instead — still once per session."),
+      row("This session", el("div", {}, adminBadgeSimple(adminSt)))),
     el("div", { class: "card", style: { marginBottom: "16px" } },
       el("h2", {}, "AI Advisor (Gemini)"),
       row("API key", ai.key_found ? el("div", {}, "Found", el("div", { class: "muted" }, ai.key_source))

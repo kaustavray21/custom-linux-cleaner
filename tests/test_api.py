@@ -161,7 +161,7 @@ class ApiTests(unittest.TestCase):
 
         ran = []
 
-        def fake_execute(plan, log=lambda l: None, run=None):
+        def fake_execute(plan, admin=None, log=lambda l: None, run=None):
             ran.append(plan)
             return {"ok": True, "moved": []}
 
@@ -174,7 +174,8 @@ class ApiTests(unittest.TestCase):
             self.assertNotIn("icon_path", r["apps"][0])
             plan = self.app.apps_plan({}, {"id": "snap:spotify"})
             self.assertEqual(plan["packages"], ["spotify"])
-            self.assertNotIn("root_cmds", plan)  # commands never leave the backend
+            self.assertNotIn("root_ops", plan)  # commands never leave the backend
+            self.assertTrue(plan["needs_password"])
             with self.assertRaises(ApiError):
                 self.app.apps_plan({}, {"id": "snap:not-installed"})
             with self.assertRaises(ApiError):
@@ -183,7 +184,7 @@ class ApiTests(unittest.TestCase):
             self.app.apps.thread.join(5)
             job = self.app.apps_job({}, {})
             self.assertTrue(job["ok"], job)
-            self.assertEqual(ran[0]["root_cmds"][0][1:], ["remove", "spotify"])
+            self.assertEqual(ran[0]["root_ops"], [{"op": "snap_remove", "name": "spotify", "purge": False}])
             # Icons: token may come in the query string (for <img src>), CSP forbids scripts.
             srv = serve(self.app)
             try:

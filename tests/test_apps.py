@@ -141,10 +141,10 @@ class AppsTests(unittest.TestCase):
         p = apps.plan_uninstall(by["GIMP"], remove_data=True, run=self.run)
         self.assertEqual(p["packages"], ["gimp"])
         self.assertTrue(p["needs_admin"])
-        self.assertIn("purge", p["root_cmds"][0])
+        self.assertEqual(p["root_ops"], [{"op": "apt_remove", "pkg": "gimp", "purge": True}])
         self.assertIn(os.path.join(self.home, ".config", "GIMP"), p["trash_paths"])
         p = apps.plan_uninstall(by["Spotify"], remove_data=False, run=self.run)
-        self.assertEqual(p["root_cmds"][0][1:], ["remove", "spotify"])
+        self.assertEqual(p["root_ops"], [{"op": "snap_remove", "name": "spotify", "purge": False}])
         self.assertTrue(any("31 days" in w for w in p["warnings"]))
         self.assertEqual(p["trash_paths"], [])
         p = apps.plan_uninstall(by["Tool"], remove_data=False, run=self.run, home=self.home)
@@ -158,7 +158,7 @@ class AppsTests(unittest.TestCase):
         with self.assertRaises(apps.PlanError):
             apps.plan_uninstall(evil, False, run=self.run)
         p = apps.plan_system("snap_old", r["system"], run=self.run)
-        self.assertEqual(p["root_cmds"][0][1:], ["remove", "spotify", "--revision=97"])
+        self.assertEqual(p["root_ops"], [{"op": "snap_remove", "name": "spotify", "revision": "97"}])
 
     def test_apt_plan_refuses_system_removals(self):
         def run(args, timeout=120):
@@ -167,21 +167,34 @@ class AppsTests(unittest.TestCase):
         with self.assertRaises(apps.PlanError):
             apps.plan_uninstall(by["GIMP"], False, run=run)
 
-    def test_execute_single_password_prompt_and_trash(self):
+    def test_execute_sends_root_steps_to_session_and_trashes(self):
+        class FakeAdmin:
+            active = True
+            def __init__(self):
+                self.ops = []
+            def request(self, op):
+                self.ops.append(op)
+                return {"ok": True, "out": ""}
         r, by = self.collect()
         p = apps.plan_uninstall(by["Tool"], remove_data=True, run=self.run, home=self.home)
-        p["root_cmds"] = [["/usr/bin/snap", "remove", "a"], ["/usr/bin/snap", "remove", "b"]]
-        res = apps.execute(p, run=self.run)
+        p["root_ops"] = [{"op": "snap_remove", "name": "a"}, {"op": "snap_remove", "name": "b"}]
+        admin = FakeAdmin()
+        res = apps.execute(p, admin=admin, run=self.run)
         self.assertTrue(res["ok"], res)
-        pk = [c for c in self.run.calls if c[0] == "pkexec"]
-        self.assertEqual(len(pk), 1)
-        self.assertEqual(pk[0][3], "/usr/bin/snap remove a && /usr/bin/snap remove b")
+        self.assertEqual([o["name"] for o in admin.ops], ["a", "b"])
+        self.assertFalse([c for c in self.run.calls if c[0] == "pkexec"])  # no per-action password prompt
         self.assertFalse(os.path.exists(os.path.join(self.home, "Applications", "Tool")))
         self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "toolapp")))
 
     def test_cancelled_password(self):
-        p = {"root_cmds": [["x"]], "user_cmds": [], "trash_paths": []}
-        res = apps.execute(p, run=lambda a, timeout=0: (126, "", "Error executing command: Request dismissed"))
+        from disk_cleaner.admin import AdminError
+
+        class NoAdmin:
+            active = False
+            def request(self, op):
+                raise AdminError("Cancelled: the password dialog was closed.")
+        p = {"source": "snap", "root_ops": [{"op": "x"}], "user_cmds": [], "trash_paths": []}
+        res = apps.execute(p, admin=NoAdmin())
         self.assertFalse(res["ok"])
         self.assertIn("Cancelled", res["error"])
 
@@ -198,7 +211,7 @@ class AppsTests(unittest.TestCase):
         with mock.patch.object(apps.os.path, "islink", return_value=False):
             p = apps.plan_uninstall(item, False, run=self.run, home=self.home)
         self.assertTrue(p["needs_admin"])
-        self.assertEqual(p["root_cmds"][0][1:], ["-rf", "--", "/opt/SomeApp"])
+        self.assertEqual(p["root_ops"], [{"op": "rm_opt_dir", "path": "/opt/SomeApp"}])
         item["install_dir"] = "/etc"
         with self.assertRaises(apps.PlanError):
             apps.plan_uninstall(item, False, run=self.run, home=self.home)

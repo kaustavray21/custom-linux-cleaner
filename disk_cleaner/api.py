@@ -23,6 +23,7 @@ from .classify import CATEGORY_LABELS, KINDS
 from .cli import ScanLock, load_settings, run_scan, save_settings
 from .scanner import Progress
 from . import apps as appsmod
+from .admin import AdminError, AdminSession
 from . import models, service, trash
 from .ai import advisor as ai_advisor
 from .ai import config as ai_config
@@ -156,9 +157,10 @@ class AppsManager:
 
     TTL = 120
 
-    def __init__(self, store: Store, scans: "ScanManager"):
+    def __init__(self, store: Store, scans: "ScanManager", admin: AdminSession):
         self.store = store
         self.scans = scans
+        self.admin = admin
         self.lock = threading.Lock()
         self.data: dict | None = None
         self.job: dict = {"running": False}
@@ -206,7 +208,7 @@ class AppsManager:
 
         def work():
             try:
-                res = appsmod.execute(plan, log=log)
+                res = appsmod.execute(plan, admin=self.admin, log=log)
                 self.job.update(ok=res["ok"], error=res.get("error", ""), errors=res.get("errors", []))
                 if res["ok"]:
                     trash.log_action("uninstall" if not plan["id"].startswith("system:") else plan["id"].replace(":", "_"),
@@ -252,7 +254,9 @@ class App:
         self.dups: DuplicateFinder | None = None
         self.auto = None  # AutoScanner, attached by the desktop app
         self.ai = AiManager(self.store)
-        self.apps = AppsManager(self.store, self.scans)
+        self.admin = AdminSession()
+        self.admin_error = ""
+        self.apps = AppsManager(self.store, self.scans, self.admin)
         self.routes = {
             ("GET", "/api/status"): self.status,
             ("POST", "/api/scan"): self.start_scan,
@@ -291,6 +295,9 @@ class App:
             ("POST", "/api/apps/plan"): self.apps_plan,
             ("POST", "/api/apps/run"): self.apps_run,
             ("GET", "/api/apps/job"): self.apps_job,
+            ("GET", "/api/admin"): self.admin_status,
+            ("POST", "/api/admin/unlock"): self.admin_unlock,
+            ("POST", "/api/admin/lock"): self.admin_lock,
         }
 
     # -- helpers ---------------------------------------------------------
@@ -601,6 +608,8 @@ class App:
             new["interval_hours"] = max(1, min(int(body["interval_hours"]), 24 * 30))
         if "dup_min_size" in body:
             new["dup_min_size"] = max(1, int(body["dup_min_size"]))
+        if "admin_at_start" in body:
+            new["admin_at_start"] = bool(body["admin_at_start"])
         if "exclude" in body:
             new["exclude"] = [os.path.abspath(os.path.expanduser(p.strip())) for p in body["exclude"] if p.strip()]
         save_settings(new)
@@ -811,7 +820,7 @@ class App:
                 "counts": {k: len(v) for k, v in data["packages"].items()},
                 "totals": {"size": sum(a["size"] for a in apps), "cache": sum(a["cache_size"] for a in apps),
                            "data": sum(a["data_size"] for a in apps)},
-                "job": self.apps.job}
+                "job": self.apps.job, "admin": self.admin_status({}, {})}
 
     def apps_packages(self, q, body):
         source = q.get("source", "apt")
@@ -837,7 +846,8 @@ class App:
     def apps_plan(self, q, body):
         plan = self.apps.plan(str(body.get("id", "")), bool(body.get("remove_data")))
         return {k: plan[k] for k in ("id", "name", "source", "packages", "warnings", "needs_admin", "size",
-                                     "trash_paths", "confirm")} | {"data_bytes": plan.get("data_bytes", 0)}
+                                     "trash_paths", "confirm")} | {"data_bytes": plan.get("data_bytes", 0),
+                                                                    "needs_password": plan["needs_admin"] and not self.admin.active}
 
     def apps_run(self, q, body):
         plan = self.apps.plan(str(body.get("id", "")), bool(body.get("remove_data")))
@@ -848,6 +858,36 @@ class App:
 
     def apps_job(self, q, body):
         return self.apps.job
+
+    # -- administrator session (one password per app session) -------------------
+    def admin_status(self, q, body):
+        return self.admin.status() | {"error": self.admin_error}
+
+    def unlock_in_background(self) -> None:
+        if self.admin.active or self.admin.unlocking:
+            return
+        self.admin_error = ""
+        self.admin.unlocking = True  # shown right away; start() resets it
+
+        def work():
+            try:
+                self.admin.start()
+            except AdminError as exc:
+                self.admin_error = str(exc)
+            finally:
+                self.admin.unlocking = False
+
+        threading.Thread(target=work, name="admin-unlock", daemon=True).start()
+
+    def admin_unlock(self, q, body):
+        self.unlock_in_background()
+        return self.admin_status({}, {})
+
+    def admin_lock(self, q, body):
+        if self.apps.thread is not None and self.apps.thread.is_alive():
+            raise ApiError(409, "Wait for the running action to finish.")
+        self.admin.stop()
+        return self.admin_status({}, {})
 
 
 TOKEN_IN_QUERY = {"/api/apps/icon"}  # <img src> can't send headers

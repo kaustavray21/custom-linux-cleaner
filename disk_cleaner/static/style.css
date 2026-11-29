@@ -178,3 +178,5 @@ td.name .app-more { white-space: normal; }
 .tile.static:hover { border-color: var(--border); }
 .job { margin-bottom: 16px; border-color: var(--accent); }
 .job[hidden] { display: none; }
+.admin-badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--surface-2); }
+.admin-badge.on { background: color-mix(in srgb, var(--good) 15%, transparent); color: var(--good); }

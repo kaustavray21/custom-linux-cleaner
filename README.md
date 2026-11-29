@@ -109,9 +109,15 @@ Reports are kept 30 days in `~/.local/share/disk-cleaner/ai/`.
   from other web pages are refused.
 - Uninstalling: apt removals are dry-run first and the exact package list is shown; anything that
   would take essential/desktop packages with it, or more than 30 packages, is refused. Core snaps,
-  the desktop's own apps and this app can't be removed. Administrator steps (apt, snap, `/opt`)
-  run through one `pkexec` password prompt; Flatpak asks on its own. App data is moved to Trash;
+  the desktop's own apps and this app can't be removed. App data is moved to Trash;
   `snap remove` keeps a 31-day backup unless you also delete the data.
+- **One administrator password per session.** When the app opens (or at the first uninstall/system
+  clean-up, if you turn that off in Settings) `pkexec` asks for your password once and starts a small
+  root helper (`disk_cleaner/privhelper.py`). It lives until you close the window (or press **Lock**),
+  then exits. It does not run arbitrary commands: it only knows "remove apt package / snap / old snap
+  revision / Flatpak", "apt clean / autoremove" and "delete a folder directly in /opt or a launcher
+  in /usr/share/applications", and re-checks every request itself (names, protected packages, apt
+  dry-run, no symlinks).
 - Every action is logged to `~/.local/state/disk-cleaner/actions.log`.
 
 ## Where things are stored

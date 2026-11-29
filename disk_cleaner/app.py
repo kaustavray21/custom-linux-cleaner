@@ -55,9 +55,15 @@ def main() -> int:
     win.add(view)
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
+    from .cli import load_settings
+    if load_settings().get("admin_at_start", True):
+        # Ask for the administrator password once, now; uninstalls and system clean-up
+        # then need no password until the window is closed.
+        GLib.timeout_add(1500, lambda: app.unlock_in_background() and False)
     try:
         Gtk.main()
     finally:
+        app.admin.stop()  # the root helper exits with the app
         server.shutdown()
     return 0
 
