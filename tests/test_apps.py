@@ -1,0 +1,196 @@
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from disk_cleaner import apps
+from tests.helpers import write
+
+SNAP_LIST = """Name      Version   Rev   Tracking       Publisher   Notes
+core22    2026      3129  latest/stable  canonical** base
+spotify   1.2.95    99    latest/stable  spotify**   -
+spotify   1.2.92    97    latest/stable  spotify**   disabled
+"""
+DPKG = ("ii \tgimp\t2.10\t20000\tno\toptional\tGNU Image Manipulation Program\n"
+        "ii \tlibgimp2.0\t2.10\t30000\tno\toptional\tlibs\n"
+        "ii \tbash\t5.2\t1800\tyes\trequired\tshell\n"
+        "rc \told-thing\t1\t10\tno\toptional\tremoved\n")
+GNOME_STATE = """<?xml version="1.0"?>
+<application-state><context id="">
+<application id="gimp.desktop" score="12.5" last-seen="1700000000"/>
+<application id="spotify_spotify.desktop" score="900" last-seen="1790000000"/>
+</context></application-state>"""
+
+
+class FakeRun:
+    def __init__(self, tmp):
+        self.calls = []
+        self.tmp = tmp
+
+    def __call__(self, args, timeout=120):
+        self.calls.append(args)
+        cmd = " ".join(args[:3])
+        if args[0] == "dpkg-query" and args[1] == "-W":
+            return 0, DPKG, ""
+        if args[0] == "dpkg-query" and args[1] == "-S":
+            return 0, "".join(f"gimp: {p}\n" for p in args[2:] if p.endswith("gimp.desktop")), ""
+        if args[:2] == ["apt-mark", "showauto"]:
+            return 0, "libgimp2.0\n", ""
+        if cmd.startswith("snap list"):
+            return 0, SNAP_LIST, ""
+        if args[0] == "flatpak":
+            return 0, "", ""
+        if args[:3] == ["apt-get", "-s", "autoremove"]:
+            return 0, "Remv libgimp2.0 [2.10]\n", ""
+        if args[:3] in (["apt-get", "-s", "remove"], ["apt-get", "-s", "purge"]):
+            return 0, f"Remv {args[3]} [1]\n", ""
+        if args[0] == "pkexec":
+            return 0, "done", ""
+        return 1, "", "unexpected"
+
+
+class AppsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        self.home = os.path.join(t, "home", "u")
+        self.env_patch = mock.patch.dict(os.environ, {"XDG_STATE_HOME": os.path.join(t, "state"),
+                                                      "XDG_DATA_HOME": os.path.join(t, "data"),
+                                                      "DISK_CLEANER_TRASH_DIRS": ""})
+        self.env_patch.start()
+        sysd, snapd, userd = (os.path.join(t, d) for d in ("sys-apps", "snap-apps", "user-apps"))
+        for d in (sysd, snapd, userd):
+            os.makedirs(d)
+        icons = os.path.join(t, "icons")
+        write(os.path.join(icons, "hicolor", "48x48", "apps", "gimp.png"), 10)
+        with open(os.path.join(sysd, "gimp.desktop"), "w") as fh:
+            fh.write("[Desktop Entry]\nType=Application\nName=GIMP\nComment=Edit images\nExec=gimp %U\nIcon=gimp\n"
+                     "[Desktop Action new]\nName=Ignored\n")
+        with open(os.path.join(sysd, "helper.desktop"), "w") as fh:
+            fh.write("[Desktop Entry]\nType=Application\nName=Helper\nExec=helper\nNoDisplay=true\n")
+        write(os.path.join(t, "snap-icon.png"), 10)
+        with open(os.path.join(snapd, "spotify_spotify.desktop"), "w") as fh:
+            fh.write(f"[Desktop Entry]\nName=Spotify\nExec=/snap/bin/spotify\nIcon={t}/snap-icon.png\n"
+                     "X-SnapInstanceName=spotify\n")
+        self.opt = os.path.join(t, "fake-opt")
+        tool = os.path.join(self.home, "Applications", "Tool", "bin", "tool")
+        write(tool, 100)
+        os.chmod(tool, 0o755)
+        with open(os.path.join(userd, "tool.desktop"), "w") as fh:
+            fh.write(f"[Desktop Entry]\nName=Tool\nExec=\"{tool}\" --x\nStartupWMClass=ToolApp\n")
+        with open(os.path.join(userd, "chrome-abc-Default.desktop"), "w") as fh:
+            fh.write("[Desktop Entry]\nName=Some Web App\nExec=/opt/google/chrome --app-id=abc\n")
+        # Data folders
+        write(os.path.join(self.home, ".config", "GIMP", "2.10", "gimprc"), 100)
+        write(os.path.join(self.home, ".cache", "gimp", "thumbs"), 100)
+        write(os.path.join(self.home, "snap", "spotify", "97", ".cache", "x"), 100)
+        write(os.path.join(self.home, ".config", "toolapp", "s"), 100)
+        state = os.path.join(t, "application_state")
+        with open(state, "w") as fh:
+            fh.write(GNOME_STATE)
+        snaps_dir = os.path.join(t, "snaps")
+        write(os.path.join(snaps_dir, "spotify_99.snap"), 5000)
+        write(os.path.join(snaps_dir, "spotify_97.snap"), 4000)
+        self.env = apps.Env(home=self.home, desktop_dirs=[(sysd, "system"), (snapd, "snap"), (userd, "user")],
+                            snaps_dir=snaps_dir, apt_cache=os.path.join(t, "nope"), gnome_state=state,
+                            icon_dirs=[icons], pixmaps=os.path.join(t, "pix"), proc=os.path.join(t, "proc"))
+        self.run = FakeRun(t)
+        self.apps = apps.Apps(None, self.env, self.run)
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def collect(self):
+        r = self.apps.collect()
+        return r, {a["name"]: a for a in r["apps"]}
+
+    def test_discovers_apps_from_every_source(self):
+        r, by = self.collect()
+        self.assertEqual(set(by), {"GIMP", "Spotify", "Tool", "Some Web App"})  # NoDisplay skipped
+        gimp, spotify, tool, web = by["GIMP"], by["Spotify"], by["Tool"], by["Some Web App"]
+        self.assertEqual((gimp["source"], gimp["package"], gimp["size"]), ("apt", "gimp", 20000 * 1024))
+        self.assertEqual(gimp["comment"], "Edit images")
+        self.assertTrue(gimp["icon_path"].endswith("gimp.png"))
+        self.assertEqual(gimp["last_opened"], 1700000000)
+        self.assertEqual(spotify["source"], "snap")
+        self.assertEqual(spotify["size"], 5000)
+        self.assertEqual(len(spotify["old_revisions"]), 1)
+        self.assertTrue(spotify["icon_path"].endswith("snap-icon.png"))
+        self.assertEqual(tool["source"], "manual")
+        self.assertEqual(tool["install_dir"], os.path.join(self.home, "Applications", "Tool"))
+        self.assertEqual(web["source"], "webapp")
+        # Data folders matched by name, WM class and snap folder
+        self.assertIn(os.path.join(self.home, ".config", "GIMP"), [d["path"] for d in gimp["data"]])
+        self.assertIn(os.path.join(self.home, ".cache", "gimp"), [c["path"] for c in gimp["cache"]])
+        self.assertIn(os.path.join(self.home, "snap", "spotify", "97", ".cache"), [c["path"] for c in spotify["cache"]])
+        self.assertIn(os.path.join(self.home, ".config", "toolapp"), [d["path"] for d in tool["data"]])
+        # Packages and system clean-up
+        names = [p["name"] for p in r["packages"]["apt"]]
+        self.assertNotIn("old-thing", names)
+        bash = next(p for p in r["packages"]["apt"] if p["name"] == "bash")
+        self.assertTrue(bash["blocked"])
+        self.assertEqual(r["packages"]["snap"][0]["name"], "spotify")
+        core = next(p for p in r["packages"]["snap"] if p["name"] == "core22")
+        self.assertTrue(core["blocked"])
+        self.assertEqual(r["system"]["snap_old_size"], 4000)
+        self.assertEqual(r["system"]["autoremove"][0]["name"], "libgimp2.0")
+
+    def test_plans(self):
+        r, by = self.collect()
+        p = apps.plan_uninstall(by["GIMP"], remove_data=True, run=self.run)
+        self.assertEqual(p["packages"], ["gimp"])
+        self.assertTrue(p["needs_admin"])
+        self.assertIn("purge", p["root_cmds"][0])
+        self.assertIn(os.path.join(self.home, ".config", "GIMP"), p["trash_paths"])
+        p = apps.plan_uninstall(by["Spotify"], remove_data=False, run=self.run)
+        self.assertEqual(p["root_cmds"][0][1:], ["remove", "spotify"])
+        self.assertTrue(any("31 days" in w for w in p["warnings"]))
+        self.assertEqual(p["trash_paths"], [])
+        p = apps.plan_uninstall(by["Tool"], remove_data=False, run=self.run, home=self.home)
+        self.assertFalse(p["needs_admin"])
+        self.assertIn(os.path.join(self.home, "Applications", "Tool"), p["trash_paths"])
+        self.assertTrue(any(t.endswith("tool.desktop") for t in p["trash_paths"]))
+        bash = next(x for x in r["packages"]["apt"] if x["name"] == "bash")
+        with self.assertRaises(apps.PlanError):
+            apps.plan_uninstall(bash, False, run=self.run)
+        evil = dict(by["GIMP"], package="gimp; rm -rf /", blocked="")
+        with self.assertRaises(apps.PlanError):
+            apps.plan_uninstall(evil, False, run=self.run)
+        p = apps.plan_system("snap_old", r["system"], run=self.run)
+        self.assertEqual(p["root_cmds"][0][1:], ["remove", "spotify", "--revision=97"])
+
+    def test_apt_plan_refuses_system_removals(self):
+        def run(args, timeout=120):
+            return 0, "Remv gimp [1]\nRemv gnome-shell [1]\n", ""
+        r, by = self.collect()
+        with self.assertRaises(apps.PlanError):
+            apps.plan_uninstall(by["GIMP"], False, run=run)
+
+    def test_execute_single_password_prompt_and_trash(self):
+        r, by = self.collect()
+        p = apps.plan_uninstall(by["Tool"], remove_data=True, run=self.run, home=self.home)
+        p["root_cmds"] = [["/usr/bin/snap", "remove", "a"], ["/usr/bin/snap", "remove", "b"]]
+        res = apps.execute(p, run=self.run)
+        self.assertTrue(res["ok"], res)
+        pk = [c for c in self.run.calls if c[0] == "pkexec"]
+        self.assertEqual(len(pk), 1)
+        self.assertEqual(pk[0][3], "/usr/bin/snap remove a && /usr/bin/snap remove b")
+        self.assertFalse(os.path.exists(os.path.join(self.home, "Applications", "Tool")))
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".config", "toolapp")))
+
+    def test_cancelled_password(self):
+        p = {"root_cmds": [["x"]], "user_cmds": [], "trash_paths": []}
+        res = apps.execute(p, run=lambda a, timeout=0: (126, "", "Error executing command: Request dismissed"))
+        self.assertFalse(res["ok"])
+        self.assertIn("Cancelled", res["error"])
+
+    def test_parsers(self):
+        self.assertEqual(apps.parse_human_size("2.9\xa0MB"), 2_900_000)
+        self.assertEqual(apps.parse_human_size("1.1 GB"), 1_100_000_000)
+        self.assertEqual(apps.exec_command("env FOO=1 /opt/x/run %U"), "/opt/x/run")
+        self.assertEqual(apps.parse_dpkg_owners("a, b: /p\ndiversion by x from: /q\n"), {"/p": "a"})
+
+
+if __name__ == "__main__":
+    unittest.main()
