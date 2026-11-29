@@ -60,6 +60,9 @@ Your job:
    - "keep": apps that look rarely used but are worth keeping (e.g. the only
      browser/mail client, drivers/system utilities, tools for active projects),
      or big apps that are clearly in regular use.
+   "never (no record)" only means the desktop has no record of opening it (records
+   may be newer than the app); if its files changed recently, it may still be in
+   use, so say so or prefer "keep".
    Don't suggest removing an app just because it is big.
 Sizes in the brief are exact; don't restate them in reasons unless useful."""
 
@@ -303,6 +306,7 @@ class Advisor:
                 "id": aid, "name": a["name"], "what": a.get("comment", "")[:80], "source": a["source"],
                 "program": human(a["size"]), "cache": human(a["cache_size"]), "data": human(a["data_size"]),
                 "last_opened_days_ago": days if days is not None else ("never (no record)" if self.usage_known else "unknown"),
+                "files_last_changed_days_ago": int((now - a["last_activity"]) // 86400) if a.get("last_activity") else None,
                 "usage_score": a.get("usage_score"), "running_now": a.get("running", False),
             })
         sysc = data.get("system", {})
@@ -379,7 +383,7 @@ class Advisor:
             if c.get("in_use") or c.get("git_dirty"):
                 action, risk = "review", "caution"
             elif action == "trash" and c.get("owner") == "user" and not c.get("proof"):
-                action = "review"  # personal files need hard evidence (kept duplicate, already extracted)
+                action, risk = "review", "caution"  # personal files need hard evidence (kept duplicate, already extracted)
             if c.get("warn"):
                 risk = "caution"
             suggestions.append({
