@@ -37,6 +37,7 @@ Command line:
 | Screen | What it shows |
 |---|---|
 | AI Advisor | Daily summary and exact delete suggestions from Gemini, with reasons; tick and Move to Trash (see below) |
+| Applications | Every installed app (apt, Snap, Flatpak, /opt or home installs, web apps) with its icon, program/cache/data size and when it was last opened; **Clear cache** and **Uninstall** (optionally with its settings & data). Tabs list all APT/Snap/Flatpak packages. System clean-up: old snap versions, APT download cache, unused packages |
 | Overview | Free space per disk, **what is using space** (system, apps' data, caches, venvs, node_modules, models…) and **your files by type** as pie charts, quick wins, biggest folders and files |
 | Explorer | Drill-down pie chart of any folder; click a slice to go in |
 | Your Files | Images (JPEG filter), videos, audio, archives (tar…), disk images, PDFs, documents/slides, datasets (CSV filter), model files, code — with all locations, size/age filters, search |
@@ -86,6 +87,12 @@ How it works and what it costs:
 ./run.sh ai-review --folder ~/Downloads
 ```
 
+The review also covers **installed applications**: Gemini sees when each app was last opened
+(GNOME's usage record), how much space its program, cache and data take, and suggests which to
+**remove** and which to **keep**. Code only accepts "remove" for apps unused for 60+ days (or with
+no record of being opened), not running and not part of the system. **Keep** hides an app from
+future suggestions.
+
 Reports are kept 30 days in `~/.local/share/disk-cleaner/ai/`.
 
 ## Safety
@@ -100,6 +107,11 @@ Reports are kept 30 days in `~/.local/share/disk-cleaner/ai/`.
   link removes only the link.
 - The window talks to its backend over `127.0.0.1` with a random per-session token; form posts
   from other web pages are refused.
+- Uninstalling: apt removals are dry-run first and the exact package list is shown; anything that
+  would take essential/desktop packages with it, or more than 30 packages, is refused. Core snaps,
+  the desktop's own apps and this app can't be removed. Administrator steps (apt, snap, `/opt`)
+  run through one `pkexec` password prompt; Flatpak asks on its own. App data is moved to Trash;
+  `snap remove` keeps a 31-day backup unless you also delete the data.
 - Every action is logged to `~/.local/state/disk-cleaner/actions.log`.
 
 ## Where things are stored
@@ -130,5 +142,5 @@ DISK_CLEANER_DEBUG=1 ./run.sh                          # request log + right-cli
 
 Code layout: `disk_cleaner/classify.py` (file types and software-folder rules),
 `scanner.py`, `store.py`, `api.py`, `trash.py`, `duplicates.py`, `models.py`,
-`watcher.py`, `service.py`, `app.py`, AI Advisor in `disk_cleaner/ai/` (`config`, `budget`,
+`watcher.py`, `service.py`, `apps.py` (installed software), `app.py`, AI Advisor in `disk_cleaner/ai/` (`config`, `budget`,
 `gemini`, `tools`, `advisor`), UI in `disk_cleaner/static/`.
