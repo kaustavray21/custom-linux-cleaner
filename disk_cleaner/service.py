@@ -49,13 +49,32 @@ TimeoutStartSec=2h
 """
 
 
+def schedule(hours: int) -> str:
+    """Wall-clock schedule for the timer.
+
+    A monotonic ``OnUnitActiveSec=`` stops counting while a laptop is suspended,
+    so "every 24 h" drifted by the time spent asleep. Calendar times plus
+    ``Persistent=true`` run on schedule, and right after wake-up/boot if missed.
+    """
+    if hours < 24 and 24 % hours == 0:
+        return f"OnCalendar=*-*-* 00/{hours}:00:00"
+    if hours == 24:
+        return "OnCalendar=daily"
+    if hours == 168:
+        return "OnCalendar=weekly"
+    if hours % 24 == 0:
+        return f"OnCalendar=*-*-1/{hours // 24} 00:00:00"
+    return f"OnUnitActiveSec={hours}h"  # odd intervals: no calendar equivalent
+
+
 def timer_text(hours: int) -> str:
     return f"""[Unit]
 Description=Run Disk Cleaner scan every {hours} hours
 
 [Timer]
 OnBootSec=10min
-OnUnitActiveSec={hours}h
+{schedule(hours)}
+Persistent=true
 RandomizedDelaySec=5min
 Unit={UNIT}.service
 

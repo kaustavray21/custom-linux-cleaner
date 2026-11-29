@@ -24,7 +24,8 @@ class ServiceTests(unittest.TestCase):
                 timer = fh.read()
             with open(os.path.join(d, "disk-cleaner-scan.service")) as fh:
                 svc = fh.read()
-            self.assertIn("OnUnitActiveSec=12h", timer)
+            self.assertIn("OnCalendar=*-*-* 00/12:00:00", timer)
+            self.assertIn("Persistent=true", timer)
             self.assertIn("OnBootSec=10min", timer)
             self.assertIn("-m disk_cleaner scan --quiet", svc)
             self.assertIn("ExecStartPost=-", svc)
@@ -37,6 +38,13 @@ class ServiceTests(unittest.TestCase):
             service.uninstall()
             self.assertEqual(os.listdir(d), [])
 
+
+    def test_schedule_uses_wall_clock(self):
+        self.assertEqual(service.schedule(24), "OnCalendar=daily")
+        self.assertEqual(service.schedule(6), "OnCalendar=*-*-* 00/6:00:00")
+        self.assertEqual(service.schedule(168), "OnCalendar=weekly")
+        self.assertEqual(service.schedule(72), "OnCalendar=*-*-1/3 00:00:00")
+        self.assertEqual(service.schedule(5), "OnUnitActiveSec=5h")
 
     def test_paths_with_spaces_and_percent(self):
         text = service.service_text("/home/u/my projects/100% clean")
