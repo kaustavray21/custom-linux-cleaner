@@ -8,6 +8,11 @@ PY=/usr/bin/python3
 [ -x "$PY" ] || PY="$(command -v python3)"
 
 cd "$HERE"
+# Keep the API key and the saved scans readable by you only.
+if [ -f .env ]; then chmod 600 .env; fi
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/disk-cleaner"
+mkdir -p "$DATA"
+chmod 700 "$DATA"
 echo "Installing background scan service…"
 "$PY" -c "from disk_cleaner import service; from disk_cleaner.cli import load_settings; s = load_settings(); print(service.install(s['interval_hours'], s['auto_scan']))"
 systemctl --user list-timers disk-cleaner-scan.timer --no-pager || true

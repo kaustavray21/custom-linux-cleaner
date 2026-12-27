@@ -949,6 +949,15 @@ def make_handler(app: App):
             if os.environ.get("DISK_CLEANER_DEBUG"):
                 super().log_message(fmt, *args)
 
+        def _local(self, method: str) -> bool:
+            """Refuse other hosts (DNS rebinding) and requests made by other web pages."""
+            port = self.server.server_address[1]
+            allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            if self.headers.get("Host", "") not in allowed:
+                return False
+            origin = self.headers.get("Origin")
+            return method == "GET" or not origin or origin in {f"http://{h}" for h in allowed}
+
         def _send(self, status: int, payload: bytes, ctype: str, csp: str = ""):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
@@ -956,6 +965,9 @@ def make_handler(app: App):
                 self.send_header("Content-Security-Policy", csp)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(payload)
 
@@ -964,6 +976,8 @@ def make_handler(app: App):
 
         def _handle(self, method: str):
             url = urlparse(self.path)
+            if not self._local(method):
+                return self._json(403, {"error": "forbidden"})
             if not url.path.startswith("/api/"):
                 return self._static(url.path)
             q = {k: v[-1] for k, v in parse_qs(url.query).items()}
@@ -1001,7 +1015,9 @@ def make_handler(app: App):
             with open(full, "rb") as fh:
                 data = fh.read()
             ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
-            self._send(200, data, ctype)
+            # Our own files only: no outside scripts, images or connections.
+            self._send(200, data, ctype, "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                                         "object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 
         def do_GET(self):
             self._handle("GET")
