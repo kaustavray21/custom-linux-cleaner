@@ -44,7 +44,7 @@ def load_settings() -> dict:
     import json
     path = os.path.join(data_dir(), "settings.json")
     defaults = {"roots": ["/"], "exclude": [], "auto_scan": True, "interval_hours": 24, "dup_min_size": 1024,
-                "admin_at_start": True}
+                "admin_at_start": True, "theme": "auto"}
     try:
         with open(path, encoding="utf-8") as fh:
             defaults.update(json.load(fh))

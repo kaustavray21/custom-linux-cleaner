@@ -52,6 +52,13 @@ class ApiTests(unittest.TestCase):
         inner = self.app.tree({"path": sp}, {})["children"][0]
         self.assertTrue(inner["warn"])  # deleting part of a venv needs confirmation
 
+    def test_theme_setting(self):
+        self.assertEqual(self.app.status({}, {})["theme"], "auto")
+        self.app.set_settings({}, {"theme": "dark"})
+        self.assertEqual(self.app.status({}, {})["theme"], "dark")
+        self.app.set_settings({}, {"theme": "neon"})  # unknown values are ignored
+        self.assertEqual(self.app.status({}, {})["theme"], "dark")
+
     def test_trash_then_restore(self):
         csv = os.path.join(self.home, "Downloads", "data", "train.csv")
         r = self.app.delete({}, {"paths": [csv], "mode": "trash"})

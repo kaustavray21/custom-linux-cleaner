@@ -354,6 +354,7 @@ class App:
             "auto": self.auto.status() if self.auto else None,
             "now": time.time(),
             # Any change -> the UI re-renders whatever screen is open (scan, delete, uninstall, AI review).
+            "theme": load_settings().get("theme", "auto"),
             "version": f"{self.changes}-{self.scans.db_mtime}-{self.ai.last_id}-{int(self.ai.running)}",
         }
 
@@ -622,6 +623,8 @@ class App:
             new["dup_min_size"] = max(1, int(body["dup_min_size"]))
         if "admin_at_start" in body:
             new["admin_at_start"] = bool(body["admin_at_start"])
+        if body.get("theme") in ("auto", "light", "dark"):
+            new["theme"] = body["theme"]
         if "exclude" in body:
             new["exclude"] = [os.path.abspath(os.path.expanduser(p.strip())) for p in body["exclude"] if p.strip()]
         save_settings(new)
