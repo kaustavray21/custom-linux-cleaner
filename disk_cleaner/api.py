@@ -26,9 +26,11 @@ from . import apps as appsmod
 from .admin import AdminError, AdminSession
 from . import desktop, models, service, trash
 from .ai import advisor as ai_advisor
+from .ai import chat as ai_chat_mod
+from .ai import guard as ai_guard
 from .ai import config as ai_config
 from .ai.budget import Budget
-from .ai.gemini import GeminiError
+from .ai.gemini import Gemini, GeminiError
 from .ai.tools import warn_for as _warn_for
 from .duplicates import DuplicateFinder
 from .store import Store, scan_db_path
@@ -256,6 +258,7 @@ class App:
         self.dups: DuplicateFinder | None = None
         self.auto = None  # AutoScanner, attached by the desktop app
         self.ai = AiManager(self.store)
+        self.chat_lock = threading.Lock()
         self.admin = AdminSession()
         self.admin_error = ""
         self.changes = 0  # bumped whenever something is deleted/uninstalled; every screen re-renders
@@ -292,6 +295,8 @@ class App:
             ("POST", "/api/ai/review"): self.ai_review,
             ("POST", "/api/ai/keep"): self.ai_keep,
             ("POST", "/api/ai/settings"): self.ai_settings,
+            ("POST", "/api/ai/chat"): self.ai_chat,
+            ("GET", "/api/ai/context"): self.ai_context,
             ("GET", "/api/apps"): self.apps_list,
             ("GET", "/api/apps/icon"): self.apps_icon,
             ("GET", "/api/apps/packages"): self.apps_packages,
@@ -858,6 +863,33 @@ class App:
             return {"settings": ai_config.save_ai_settings(body)}
         except (ValueError, TypeError) as exc:
             raise ApiError(400, str(exc)) from exc
+
+    def ai_chat(self, q, body):
+        self.need_scan()
+        settings = ai_config.ai_settings()
+        if not settings["enabled"]:
+            raise ApiError(409, "The AI Advisor is turned off in Settings.")
+        if not self.chat_lock.acquire(blocking=False):
+            raise ApiError(409, "Still answering the previous question.")
+        try:
+            client = Gemini(ai_config.api_key(), settings["model"], Budget(settings["daily_cap"]), timeout=60)
+            history = body.get("history")
+            out = ai_chat_mod.ask(self.store, client, body.get("message", ""),
+                                  history if isinstance(history, list) else [])
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except GeminiError as exc:
+            raise ApiError(429 if exc.status == 429 else 502, str(exc)) from exc
+        finally:
+            self.chat_lock.release()
+        out["budget"] = Budget(settings["daily_cap"]).status()
+        return out
+
+    def ai_context(self, q, body):
+        """Exactly what a question sends about the disk, so the user can check it."""
+        self.need_scan()
+        data, _ = ai_chat_mod.context(self.store)
+        return {"text": ai_guard.redact(json.dumps(data, indent=1))[0]}
 
     # -- Applications ------------------------------------------------------------
     def apps_list(self, q, body):
