@@ -18,6 +18,7 @@ from ..classify import CATEGORY_LABELS, KINDS
 from ..duplicates import DuplicateFinder, hashes_db_path
 from ..scanner import human
 from ..store import Store
+from . import guard
 
 MB = 1024 ** 2
 DAY = 86400
@@ -83,7 +84,7 @@ class Collector:
     def add(self, path: str, size: int, mtime, kind: str, source: str, *signals: str, proof: bool = False) -> None:
         """Add a candidate. ``proof`` = hard evidence it is redundant (kept duplicate, already extracted);
         personal files can only be suggested for Trash with proof."""
-        if under(path, self.exclude) or under(path, self.keep):
+        if under(path, self.exclude) or under(path, self.keep) or guard.is_private(path):
             return
         if desktop.used_by(path, self.desktop_files):
             return  # e.g. the current wallpaper

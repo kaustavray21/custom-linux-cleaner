@@ -21,7 +21,7 @@ from .. import trash
 from ..cli import load_settings
 from ..scanner import human
 from ..store import Store
-from . import tools
+from . import guard, tools
 from .budget import Budget
 from .config import ai_dir, ai_settings, api_key
 from .gemini import Gemini, GeminiError, QuotaError
@@ -249,9 +249,9 @@ class Advisor:
             "mode": f"folder review of {col.short(focus)}" if focus else "daily review of the whole system",
             "context": tools.context(self.store, self.home),
             "grew_since_last_review": [{"path": col.short(g["path"]), "grew_by": human(g["grew_by"]),
-                                        "now": human(g["now"]), "new_folder": g["new"]} for g in grew],
+                                        "now": human(g["now"]), "new_folder": g["new"]} for g in grew if not guard.is_private(g["path"])],
             "previous_summary": (previous or {}).get("summary", ""),
-            "user_marked_keep": [col.short(p) for p in keep_list()][:50],
+            "user_marked_keep": [col.short(p) for p in keep_list() if not guard.is_private(p)][:50],
             "candidates": [col.brief_item(c) for c in candidates],
         }
         if apps_brief:
@@ -353,12 +353,12 @@ class Advisor:
                                      (d["id"],))
             return {"files_total": d["count"], "newest_change_days": col.age_days(d["newest"]),
                     "subfolders": [{"name": os.path.basename(s["path"]) + "/", "size": human(s["size"]),
-                                    "age_days": col.age_days(s["newest"])} for s in subs],
+                                    "age_days": col.age_days(s["newest"])} for s in subs if not guard.is_private(s["path"])],
                     "files": [{"name": f["name"], "size": human(f["disk"]), "age_days": col.age_days(f["mtime"])}
-                              for f in files]}
+                              for f in files if not guard.is_private(f["name"])]}
         try:
             st = os.lstat(path)
-            siblings = sorted(os.listdir(os.path.dirname(path)))[:30]
+            siblings = sorted(n for n in os.listdir(os.path.dirname(path)) if not guard.is_private(n))[:30]
         except OSError:
             return {"error": "no longer exists"}
         return {"size": human(st.st_size), "age_days": col.age_days(st.st_mtime),

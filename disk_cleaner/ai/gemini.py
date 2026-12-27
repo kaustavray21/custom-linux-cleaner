@@ -11,8 +11,10 @@ import json
 import os
 import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 
+from . import guard
 from .budget import Budget
 
 BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -29,7 +31,10 @@ class QuotaError(GeminiError):
 
 
 def base_url() -> str:
-    return os.environ.get("DISK_CLEANER_GEMINI_URL", BASE_URL).rstrip("/")
+    """Google, or a stand-in on this computer (tests). The API key is never sent anywhere else."""
+    url = os.environ.get("DISK_CLEANER_GEMINI_URL", BASE_URL).rstrip("/")
+    host = urllib.parse.urlsplit(url).hostname
+    return url if url == BASE_URL or host in ("127.0.0.1", "localhost", "::1") else BASE_URL
 
 
 def _scrub(text: str, key: str) -> str:
@@ -85,7 +90,7 @@ class Gemini:
         """One structured call. Returns (parsed JSON, raw text). Retries once on 5xx/network errors."""
         payload = {
             "systemInstruction": {"parts": [{"text": system}]},
-            "contents": contents,
+            "contents": guard.redact_contents(contents),  # secrets never leave this computer
             "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema,
                                  "temperature": 0.2},
         }
