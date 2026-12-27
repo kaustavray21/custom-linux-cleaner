@@ -13,12 +13,34 @@
     <div class="nav" id="nav"></div>
     <div class="scan-box" id="scan-box"></div>
   </nav>
-  <main id="main" tabindex="-1"></main>
+  <div class="content">
+    <header class="topbar">
+      <div class="search">
+        <input id="search" type="search" placeholder="Search screens and your files (Ctrl+K)" autocomplete="off"
+          role="combobox" aria-label="Search screens and your files" aria-controls="search-results" aria-expanded="false">
+        <div class="results" id="search-results" role="listbox" hidden></div>
+      </div>
+      <div class="scan-pill" id="scan-pill"></div>
+      <button class="btn" id="theme" type="button"></button>
+      <button class="btn primary" id="smart" type="button" title="Review the safe clean-up items in one list">Smart Clean</button>
+    </header>
+    <main id="main" tabindex="-1"></main>
+  </div>
 </div>
 <div class="selbar" id="selbar" hidden></div>
 <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
 <div class="modal-back" id="modal" hidden></div>
-<div class="toast" id="toast" hidden></div>
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="ui.js"></script>
+<script src="charts.js"></script>
+<script src="screens/overview.js"></script>
+<script src="screens/advisor.js"></script>
+<script src="screens/explorer.js"></script>
+<script src="screens/apps.js"></script>
+<script src="screens/files.js"></script>
+<script src="screens/developer.js"></script>
+<script src="screens/cleanup.js"></script>
+<script src="screens/settings.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
