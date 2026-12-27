@@ -36,10 +36,11 @@ Command line:
 
 | Screen | What it shows |
 |---|---|
-| AI Advisor | Daily summary and exact delete suggestions from Gemini, with reasons; tick and Move to Trash (see below) |
+| AI Advisor | A chat about your disk, plus a daily summary and delete suggestions from Gemini with reasons (see below) |
+| Smart Clean | Button in the top bar: caches and build output in one ticked list, moved to Trash after you confirm |
 | Applications | Every installed app (apt, Snap, Flatpak, /opt or home installs, web apps) with its icon, program/cache/data size and when it was last opened; **Clear cache** and **Uninstall** (optionally with its settings & data). Tabs list all APT/Snap/Flatpak packages. System clean-up: old snap versions, APT download cache, unused packages |
-| Overview | Free space per disk, **what is using space** (system, apps' data, caches, venvs, node_modules, models…) and **your files by type** as pie charts, quick wins, biggest folders and files |
-| Explorer | Drill-down pie chart of any folder; click a slice to go in |
+| Overview | A coloured storage bar (**what is using space**), **your files by type**, quick wins, biggest folders and files |
+| Explorer | Block map of any folder (bigger block, more space); click a block to go in |
 | Your Files | Images (JPEG filter), videos, audio, archives (tar…), disk images, PDFs, documents/slides, datasets (CSV filter), model files, code — with all locations, size/age filters, search |
 | Duplicates | Byte-identical files ≥ 1 KB; auto-select extra copies (keep oldest/newest/shortest path/outside Downloads) |
 | Environments | How many Python venvs / conda envs / `node_modules` and where; Python version, broken and unused-for-3-months flags |
@@ -87,6 +88,17 @@ How it works and what it costs:
 ./run.sh ai-review --folder ~/Downloads
 ```
 
+**Ask the AI Advisor.** Type a question in the chat box; each one uses one request. The model
+sees the biggest folders and files (names, sizes, ages), disk totals and the last summary. It
+can point at items so you can open or trash them yourself, but it cannot change anything.
+**What gets sent?** shows the exact disk data. Conversations are not saved.
+
+**Guardrails.** Files and folders that usually hold credentials (`.env`, `.ssh`, `.aws`, keys,
+certificates, anything named like a secret or password) are left out of what is sent. Every
+outgoing request also has API keys, tokens, passwords, e-mail addresses and the values in your
+`.env` blanked. This is pattern matching: it cannot recognise every secret, so don't type one
+into the chat, and add private folders to "Folders to skip". The key is only ever sent to Google.
+
 The review also covers **installed applications**: Gemini sees when each app was last opened
 (GNOME's usage record), how much space its program, cache and data take, and suggests which to
 **remove** and which to **keep**. Code only accepts "remove" for apps unused for 60+ days (or with
@@ -105,8 +117,9 @@ Reports are kept 30 days in `~/.local/share/disk-cleaner/ai/`.
   typing `DELETE`.
 - Only paths found by the last scan can be deleted. Symlinks are never followed: deleting a
   link removes only the link.
-- The window talks to its backend over `127.0.0.1` with a random per-session token; form posts
-  from other web pages are refused.
+- The window talks to its backend over `127.0.0.1` with a random per-session token; requests
+  from other web pages or host names are refused. `install.sh` makes `.env` and the data folder
+  readable by you only.
 - Uninstalling: apt removals are dry-run first and the exact package list is shown; anything that
   would take essential/desktop packages with it, or more than 30 packages, is refused. Core snaps,
   the desktop's own apps and this app can't be removed. App data is moved to Trash;
