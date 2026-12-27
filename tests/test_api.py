@@ -65,6 +65,9 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(r["results"][0]["ok"], r)
         self.assertFalse(os.path.exists(csv))
         self.assertGreater(r["freed"], 0)
+        # Undo restores with the id that delete returned.
+        undo_id = r["results"][0]["trash_id"]
+        self.assertEqual(undo_id, self.app.trash_list({}, {})["items"][0]["id"])
         self.assertEqual(self.app.store.query("SELECT * FROM files WHERE name='train.csv'"), [])
         items = self.app.trash_list({}, {})["items"]
         self.assertEqual(items[0]["original"], csv)

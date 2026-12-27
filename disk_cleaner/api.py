@@ -718,7 +718,7 @@ class App:
                 if info is None:
                     raise trash.DeleteError("Not part of the saved scan; rescan first.")
                 if mode == "trash":
-                    trash.move_to_trash(p)
+                    entry["trash_id"] = trash.trash_item(p)
                 else:
                     trash.delete_permanently(p)
                 self.store.forget_path(trash.real_target(p))

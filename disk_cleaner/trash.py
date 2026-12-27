@@ -147,6 +147,11 @@ def all_trash_dirs() -> list[str]:
 # ------------------------------------------------------------------ actions
 def move_to_trash(path: str) -> str:
     """Move to the Trash. Returns the name inside Trash/files."""
+    return trash_item(path).rpartition("::")[2]
+
+
+def trash_item(path: str) -> str:
+    """Move to the Trash. Returns the Trash item id, which ``restore`` accepts (used by Undo)."""
     real = check_deletable(path, all_trash_dirs())
     trash, topdir = trash_for(real)
     files_dir = os.path.join(trash, "files")
@@ -174,7 +179,7 @@ def move_to_trash(path: str) -> str:
         except OSError as exc:
             os.unlink(info_path)
             raise DeleteError(f"Could not move to Trash: {exc.strerror}") from exc
-        return name
+        return f"{trash}::{name}"
     raise DeleteError("Too many items with this name in the Trash.")
 
 
